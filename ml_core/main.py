@@ -11,7 +11,7 @@ import torch
 from src.diff_jpeg import DiffJPEG
 from src.enrollment import EnrollmentCapturer, load_enrollment_images
 from src.eot import EoTPipeline
-from src.models import FaceNetWrapper, resolve_device
+from src.models import ArcFaceWrapper, EnsembleFaceEncoder, FaceEncoder, FaceNetWrapper, resolve_device
 from src.optimizer import AdversarialOptimizer, OptimizationConfig
 
 ML_CORE_DIR = Path(__file__).resolve().parent
@@ -68,21 +68,6 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
 
 
 def _cmd_optimize(args: argparse.Namespace) -> int:
-    if args.ensemble:
-        print(
-            "Error: '--ensemble' (Phase 2: FaceNet + ArcFace) is not implemented yet. "
-            "Run Phase 1 without '--ensemble'.",
-            file=sys.stderr,
-        )
-        return 1
-    if args.mode == "generator":
-        print(
-            "Error: '--mode generator' (Phase 2: neural generator) is not implemented yet. "
-            "Use '--mode universal' for Phase 1.",
-            file=sys.stderr,
-        )
-        return 1
-
     device = resolve_device(args.device)
     steps = args.steps if args.steps is not None else (30 if args.synthetic else 100)
 
@@ -99,7 +84,22 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         print(f"Loaded {images_01.shape[0]} face crops of shape {tuple(images_01.shape[1:])}.")
 
     print(f"Initializing FaceNet (vggface2) on device='{device}'...")
-    encoder = FaceNetWrapper(pretrained="vggface2", device=device)
+    facenet = FaceNetWrapper(pretrained="vggface2", device=device)
+
+    encoder: FaceEncoder
+    if args.ensemble:
+        arcface = ArcFaceWrapper(
+            weights_path=args.arcface_weights,
+            device=device,
+            allow_fallback=True,
+        )
+        print(f"Ensemble enabled: {arcface.status_message}")
+        encoder = EnsembleFaceEncoder(
+            encoders=[facenet, arcface],
+            weights=[1.0 - args.arcface_weight, args.arcface_weight],
+        )
+    else:
+        encoder = facenet
 
     config = OptimizationConfig(
         eps=args.eps,
@@ -111,6 +111,7 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         eot_samples=args.eot_samples,
         use_diff_jpeg=not args.no_diff_jpeg,
         seed=args.seed,
+        mode=args.mode,
     )
 
     optimizer = AdversarialOptimizer(
@@ -129,11 +130,19 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     )
 
     print("\nOptimization finished:")
+    print(f"  Mode:                    {args.mode} (ensemble={args.ensemble})")
     print(f"  Device:                  {device}")
     print(f"  Runtime:                 {result.runtime_sec:.2f}s")
     print(f"  Clean cosine sim:        {result.clean_cosine_similarity:.4f}")
     print(f"  Cloaked cosine sim:      {result.cloaked_cosine_similarity:.4f}")
     print(f"  Robust (JPEG+EoT) sim:   {result.robust_cloaked_cosine_similarity:.4f}")
+    if result.model_metrics:
+        for model_name, m in result.model_metrics.items():
+            print(
+                f"    - {model_name}: clean={m['clean_cosine_similarity']:.4f} -> "
+                f"cloaked={m['cloaked_cosine_similarity']:.4f} "
+                f"(robust={m['robust_cloaked_cosine_similarity']:.4f})"
+            )
     print(f"  Final SSIM:              {result.final_ssim:.4f}")
     print(
         f"  Final LPIPS:             {result.final_lpips:.4f}"
@@ -143,6 +152,8 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     print(f"  Saved perturbation.npy:  {result.perturbation_path}")
     print(f"  Saved metadata.json:     {result.metadata_path}")
     print(f"  Saved preview.png:       {result.preview_path}")
+    if result.generator_path is not None:
+        print(f"  Saved generator.pt:      {result.generator_path}")
     return 0
 
 
@@ -273,13 +284,25 @@ def build_parser() -> argparse.ArgumentParser:
     opt_p.add_argument(
         "--ensemble",
         action="store_true",
-        help="Phase 2 (reserved): joint FaceNet + ArcFace optimization",
+        help="Phase 2: joint FaceNet + ArcFace differentiable optimization",
+    )
+    opt_p.add_argument(
+        "--arcface-weights",
+        type=Path,
+        default=None,
+        help="Optional path to local PyTorch (.pth/.pt) or ONNX ArcFace weights",
+    )
+    opt_p.add_argument(
+        "--arcface-weight",
+        type=float,
+        default=0.5,
+        help="Loss weight in (0, 1) for ArcFace when --ensemble is enabled (default: 0.5)",
     )
     opt_p.add_argument(
         "--mode",
-        choices=("universal", "generator"),
-        default="universal",
-        help="Perturbation mode: 'universal' (Phase 1) or 'generator' (Phase 2, reserved)",
+        choices=("pgd", "universal", "generator"),
+        default="pgd",
+        help="Perturbation mode: 'pgd' (Phase 1 default, alias 'universal') or 'generator' (Phase 2)",
     )
 
     return parser

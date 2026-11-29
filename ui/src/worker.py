@@ -161,6 +161,8 @@ class PipelineWorker(QThread):
         height: int = 480,
         target_fps: float = 30.0,
         strength: float = 1.0,
+        mode: str = "mesh",
+        anti_flicker: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -172,6 +174,9 @@ class PipelineWorker(QThread):
         self._height = height
         self._target_fps = target_fps
         self._strength = strength
+        self._mode = mode if mode in ("bbox", "mesh") else "mesh"
+        self._anti_flicker = bool(anti_flicker)
+        self._pending_mode: Optional[str] = None
 
         self._mutex = QMutex()
         self._enabled = True
@@ -202,6 +207,23 @@ class PipelineWorker(QThread):
                 self._pipeline.set_strength(strength)
             except Exception:
                 pass
+
+    def set_anti_flicker(self, enabled: bool) -> None:
+        with QMutexLocker(self._mutex):
+            self._anti_flicker = bool(enabled)
+        if self._pipeline is not None:
+            try:
+                self._pipeline.set_anti_flicker(bool(enabled))
+            except Exception:
+                pass
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("bbox", "mesh"):
+            return
+        with QMutexLocker(self._mutex):
+            if mode != self._mode:
+                self._mode = mode
+                self._pending_mode = mode
 
     def toggle_enabled(self) -> None:
         with QMutexLocker(self._mutex):
@@ -281,28 +303,70 @@ class PipelineWorker(QThread):
 
     def _run_real(self, frame_interval: float) -> None:
         """Drive the real CloakPipeline."""
-        CloakPipeline, FrameResult = _try_import_pipeline()
+        CloakPipeline, _FrameResult = _try_import_pipeline()
         if CloakPipeline is None:
             # Fallback to mock silently
             self._mock = True
             self._run_mock(frame_interval)
             return
 
+        from video_pipeline.src.face_tracker import FaceTracker  # type: ignore
+
+        with QMutexLocker(self._mutex):
+            mode = self._mode
+            anti_flicker = self._anti_flicker
+            strength = self._strength
+            enabled = self._enabled
+
+        pert_kwargs: dict = {}
+        if self._perturbation_path and os.path.isfile(self._perturbation_path):
+            pert_kwargs["perturbation_path"] = self._perturbation_path
+        else:
+            pert_kwargs["perturbation_array"] = np.zeros((160, 160, 3), dtype=np.float32)
+
         try:
             self._pipeline = CloakPipeline(
                 camera_index=self._camera_index,
                 width=self._width,
                 height=self._height,
-                perturbation_path=self._perturbation_path,
-                enable_vcam=not self._no_vcam,
-                strength=self._strength,
+                fps=max(1, int(round(self._target_fps))),
+                no_vcam=self._no_vcam,
+                strength=strength,
+                enabled=enabled,
+                mode=mode,
+                anti_flicker=anti_flicker,
+                **pert_kwargs,
             )
-            self._pipeline.start()
+            self._pipeline.open()
         except Exception as exc:
-            print(f"[PipelineWorker] Failed to start CloakPipeline: {exc}. Falling back to mock.")
-            self._mock = True
-            self._run_mock(frame_interval)
-            return
+            if mode == "mesh":
+                try:
+                    self._pipeline = CloakPipeline(
+                        camera_index=self._camera_index,
+                        width=self._width,
+                        height=self._height,
+                        fps=max(1, int(round(self._target_fps))),
+                        no_vcam=self._no_vcam,
+                        strength=strength,
+                        enabled=enabled,
+                        mode="bbox",
+                        anti_flicker=anti_flicker,
+                        **pert_kwargs,
+                    )
+                    self._pipeline.open()
+                    print(f"[PipelineWorker] Mesh mode unavailable ({exc}); running bbox mode.")
+                except Exception as bbox_exc:
+                    print(
+                        f"[PipelineWorker] Failed to start CloakPipeline: {bbox_exc}. Falling back to mock."
+                    )
+                    self._mock = True
+                    self._run_mock(frame_interval)
+                    return
+            else:
+                print(f"[PipelineWorker] Failed to start CloakPipeline: {exc}. Falling back to mock.")
+                self._mock = True
+                self._run_mock(frame_interval)
+                return
 
         fps_frames = 0
         fps_tick = time.perf_counter()
@@ -317,6 +381,19 @@ class PipelineWorker(QThread):
                     continue
                 frame_tick = now
 
+                with QMutexLocker(self._mutex):
+                    new_mode = self._pending_mode
+                    self._pending_mode = None
+
+                if new_mode is not None and self._pipeline is not None:
+                    try:
+                        new_tracker = FaceTracker(mode=new_mode)
+                        old_tracker = self._pipeline.tracker
+                        self._pipeline.tracker = new_tracker
+                        old_tracker.close()
+                    except Exception as exc:
+                        print(f"[PipelineWorker] Failed to switch mode to '{new_mode}': {exc}")
+
                 result = self._pipeline.process_frame(compute_amplified=True)
                 if result is None:
                     self.msleep(5)
@@ -327,8 +404,8 @@ class PipelineWorker(QThread):
                     m = result.metrics
                     metrics = {
                         "fps": getattr(m, "fps", 0.0),
-                        "det_ms": getattr(m, "det_ms", 0.0),
-                        "app_ms": getattr(m, "app_ms", 0.0),
+                        "det_ms": getattr(m, "detect_ms", getattr(m, "det_ms", 0.0)),
+                        "app_ms": getattr(m, "apply_ms", getattr(m, "app_ms", 0.0)),
                         "vcam_ms": getattr(m, "vcam_ms", 0.0),
                         "total_ms": getattr(m, "total_ms", 0.0),
                     }
@@ -349,7 +426,7 @@ class PipelineWorker(QThread):
         finally:
             if self._pipeline is not None:
                 try:
-                    self._pipeline.stop()
+                    self._pipeline.close()
                 except Exception:
                     pass
 
@@ -468,13 +545,19 @@ class ScorerWorker(QThread):
                 self._scorer.set_reference_frame(raw, face_bbox=None)
                 self._has_reference = True
 
-            result = self._scorer.score(cloaked, face_bbox=None)
+            result = self._scorer.score(
+                cloaked,
+                clean_frame_bgr=raw,
+                face_bbox=None,
+                compute_ssim_score=True,
+            )
+            ssim_val = getattr(result, "ssim", None)
             return {
                 "cosine_similarity": float(result.cosine_similarity),
                 "protection_score": float(result.protection_score),
                 "is_protected": bool(result.is_protected),
                 "inference_ms": float(result.inference_ms),
-                "ssim": float(getattr(result, "ssim", 0.0)),
+                "ssim": float(ssim_val) if ssim_val is not None else 1.0,
             }
         except Exception as exc:
             print(f"[ScorerWorker] score() error: {exc}")

@@ -6,13 +6,15 @@ Evaluation, live protection scoring, and robustness benchmarking suite (**Person
 
 ```text
 evaluation/
-├── main.py                        # CLI (`compare`, `robustness`, `roundtrip`)
+├── main.py                        # CLI (`compare`, `robustness`, `roundtrip`, `cloak-photo`, `clipboard`)
 ├── requirements.txt               # Python dependencies (Python 3.11+)
 ├── src/
 │   ├── __init__.py
 │   ├── recognizer.py              # FaceNet (+ optional ArcFace) similarity evaluator
 │   ├── protection_score.py        # Thread-safe live ProtectionScorer & SSIM helper
-│   └── robustness.py              # JPEG, Resize, H.264 CRF sweeps, roundtrip & plots
+│   ├── robustness.py              # JPEG, Resize, H.264 CRF sweeps, roundtrip & plots
+│   ├── upload_cloaker.py          # Phase 2 single-photo upload cloaker + scoring
+│   └── clipboard_cloaker.py       # Phase 2 Windows clipboard cloaker (--once / --watch)
 └── tests/
     └── test_evaluation.py         # Offline unit tests (no webcam/dataset required)
 ```
@@ -80,9 +82,41 @@ python main.py compare --clean clean.jpg --cloaked cloaked.png
 python main.py roundtrip --clean clean.jpg --cloaked cloaked.png --roundtrip whatsapp_downloaded.jpg
 ```
 
+### 5. Phase 2: Cloak a Photo Before Upload (`cloak-photo`)
+
+```powershell
+python main.py cloak-photo --input photo.jpg --output photo_cloaked.png --perturbation ..\ml_core\outputs\perturbation.npy
+```
+
+### 6. Phase 2: Windows Clipboard Cloaker (`clipboard`)
+
+> **Important Scope Note:** The clipboard cloaker **only protects images that you explicitly copy and cloak before sharing** (e.g., copying a photo or local snip to the clipboard before pasting it into chat or social media). It does **not** prevent or modify screenshots captured by someone else on another device.
+
+```powershell
+# Cloak the image currently on the Windows clipboard once:
+python main.py clipboard --once --perturbation ..\ml_core\outputs\perturbation.npy
+
+# Or continuously watch the clipboard and cloak newly copied images:
+python main.py clipboard --watch --perturbation ..\ml_core\outputs\perturbation.npy
+```
+
 ---
 
 ## Team Integration Contracts
+
+### Person 4 (`ui/`) — Upload Tab (`upload_cloaker.py`)
+
+```python
+from evaluation.src.upload_cloaker import cloak_uploaded_photo
+
+res = cloak_uploaded_photo(
+    input_path="photo.jpg",
+    output_path="photo_cloaked.png",
+    perturbation_path="ml_core/outputs/perturbation.npy",
+    strength=1.0,
+)
+print(res.output_path, res.cosine_similarity, res.protection_score, res.ssim, res.is_protected)
+```
 
 ### Person 4 (`ui/`) — Live `ProtectionScorer`
 

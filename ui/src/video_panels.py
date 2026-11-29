@@ -153,10 +153,10 @@ class SimilarityBadge(QWidget):
         self._similarity = 0.5
 
     def update_similarity(self, similarity: float) -> None:
-        self._similarity = max(0.0, min(1.0, similarity))
-        is_protected = similarity < _MATCH_THRESHOLD
+        self._similarity = max(0.0, min(1.0, float(similarity)))
+        is_protected = self._similarity < _MATCH_THRESHOLD
         color = self._PROTECTED_COLOR if is_protected else self._MATCHED_COLOR
-        self._value_label.setText(f"{similarity:.3f}")
+        self._value_label.setText(f"{self._similarity:.3f}")
         self._value_label.setStyleSheet(f"color: {color};")
         self._status_label.setText("✓ PROTECTED" if is_protected else "✗ MATCHED")
         self._status_label.setStyleSheet(f"color: {color}; font-size: 10px; font-weight: bold;")

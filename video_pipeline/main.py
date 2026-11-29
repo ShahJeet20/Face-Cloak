@@ -70,18 +70,19 @@ class _PreviewRenderer:
         cv2.resize(cloak, (pw, ph), dst=cloak_panel, interpolation=cv2.INTER_AREA)
 
         metrics = result.metrics
-        if show_bbox and metrics.face_bbox is not None:
+        if show_bbox:
+            boxes = metrics.face_bboxes if metrics.face_bboxes else ((metrics.face_bbox,) if metrics.face_bbox is not None else ())
             frame_h, frame_w = raw.shape[:2]
             sx = pw / float(frame_w)
             sy = ph / float(frame_h)
-            x, y, w, h = metrics.face_bbox
-            bx1 = int(round(x * sx))
-            by1 = int(round(y * sy))
-            bx2 = int(round((x + w) * sx))
-            by2 = int(round((y + h) * sy))
             color = (0, 255, 120) if metrics.enabled else (0, 180, 255)
-            cv2.rectangle(raw_panel, (bx1, by1), (bx2, by2), color, 2)
-            cv2.rectangle(amp_panel, (bx1, by1), (bx2, by2), (200, 200, 200), 1)
+            for x, y, w, h in boxes:
+                bx1 = int(round(x * sx))
+                by1 = int(round(y * sy))
+                bx2 = int(round((x + w) * sx))
+                by2 = int(round((y + h) * sy))
+                cv2.rectangle(raw_panel, (bx1, by1), (bx2, by2), color, 2)
+                cv2.rectangle(amp_panel, (bx1, by1), (bx2, by2), (200, 200, 200), 1)
 
         footer = self._canvas[y1:, :]
         footer[:] = (15, 15, 15)
@@ -89,7 +90,7 @@ class _PreviewRenderer:
             status_color = (80, 240, 120) if metrics.enabled else (80, 120, 255)
             status_text = (
                 f"Cloak: {'ON' if metrics.enabled else 'OFF'} | "
-                f"Str: {metrics.strength:.2f} | "
+                f"Str: {metrics.strength:.2f} | Faces: {metrics.face_count} | "
                 f"FPS: {metrics.fps:.1f} | "
                 f"Tot: {metrics.avg_total_ms:.1f}ms "
                 f"(cap {metrics.avg_capture_ms:.1f} / det {metrics.avg_detect_ms:.1f} / "
@@ -186,7 +187,40 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         choices=("bbox", "mesh"),
         default="bbox",
-        help="Tracking/application mode: 'bbox' (Phase 1) or 'mesh' (Phase 2, reserved)",
+        help="Tracking/application mode: 'bbox' (Phase 1 fast) or 'mesh' (Phase 2 Face Mesh warp)",
+    )
+    parser.add_argument(
+        "--anti-flicker",
+        action="store_true",
+        help="Stabilize the warped perturbation field across consecutive frames",
+    )
+    parser.add_argument(
+        "--temporal-alpha",
+        type=float,
+        default=0.65,
+        help="Temporal blend factor in (0, 1] for --anti-flicker (default: 0.65)",
+    )
+    parser.add_argument(
+        "--max-faces",
+        type=int,
+        default=1,
+        help="Maximum number of faces to track and cloak simultaneously, 1-4 (default: 1)",
+    )
+    parser.add_argument(
+        "--adaptive-blend",
+        action="store_true",
+        help="Modulate perturbation spatially by local luminance & edge energy to boost SSIM",
+    )
+    parser.add_argument(
+        "--async-capture",
+        action="store_true",
+        help="Read webcam frames continuously on a background ThreadedCamera thread",
+    )
+    parser.add_argument(
+        "--generator",
+        type=Path,
+        default=None,
+        help="Optional path to Phase 2 generator.pt or .onnx model for per-frame cloaking",
     )
     return parser.parse_args()
 
@@ -197,7 +231,7 @@ def main() -> int:
     # Cap OpenCV's internal thread pool so it does not contend with MediaPipe XNNPACK on CPU.
     cv2.setNumThreads(2)
 
-    if not args.perturbation.exists():
+    if args.generator is None and not args.perturbation.exists():
         print(
             f"Error: Perturbation file not found at '{args.perturbation}'.\n"
             "Generate a dummy perturbation first:\n"
@@ -208,7 +242,7 @@ def main() -> int:
 
     try:
         pipeline = CloakPipeline(
-            perturbation_path=args.perturbation,
+            perturbation_path=args.perturbation if args.perturbation.exists() else None,
             camera_index=args.camera,
             width=args.width,
             height=args.height,
@@ -219,9 +253,15 @@ def main() -> int:
             max_strength=args.max_strength,
             no_vcam=args.no_vcam,
             mode=args.mode,
+            anti_flicker=args.anti_flicker,
+            temporal_alpha=args.temporal_alpha,
+            max_faces=args.max_faces,
+            adaptive_blend=args.adaptive_blend,
+            async_capture=args.async_capture,
+            generator_path=args.generator,
             detect_max_width=args.detect_width,
         )
-    except NotImplementedError as exc:
+    except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -233,6 +273,8 @@ def main() -> int:
         with pipeline:
             print(
                 f"Pipeline started | Camera={args.camera} ({pipeline.width}x{pipeline.height}@{args.fps}fps) "
+                f"| Mode={args.mode} | MaxFaces={args.max_faces} | AntiFlicker={args.anti_flicker} "
+                f"| AdaptiveBlend={args.adaptive_blend} | AsyncCap={args.async_capture} "
                 f"| VirtualCam={pipeline.vcam.device_name} | Headless={args.headless}"
             )
             if renderer is not None:

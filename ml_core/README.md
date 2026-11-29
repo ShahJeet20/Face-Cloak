@@ -72,6 +72,19 @@ Or run on pre-saved face images without opening the webcam:
 python main.py optimize --input-dir path\to\face_images --output-dir outputs --perceptual lpips
 ```
 
+### 4. Phase 2: Joint FaceNet + ArcFace Ensemble & Generator Mode
+
+```powershell
+# Joint FaceNet + ArcFace ensemble PGD (uses local ArcFace weights if present, else fallback surrogate)
+python main.py optimize --synthetic --ensemble
+
+# With explicit local ArcFace weights:
+python main.py optimize --input-dir data/enrollment --ensemble --arcface-weights weights\arcface_ir_se50.pth
+
+# Neural perturbation generator mode (exports perturbation.npy + generator.pt):
+python main.py optimize --synthetic --mode generator
+```
+
 ---
 
 ## Team Integration Contracts

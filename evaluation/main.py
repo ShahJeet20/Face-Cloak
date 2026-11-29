@@ -1,4 +1,4 @@
-"""CLI entry point for Face-Cloak Evaluation (compare, robustness, roundtrip)."""
+"""CLI entry point for Face-Cloak Evaluation (compare, robustness, roundtrip, cloak-photo, clipboard)."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ import cv2
 import numpy as np
 import torch
 
+from src.clipboard_cloaker import cloak_clipboard_once, watch_clipboard
 from src.protection_score import compute_ssim, map_similarity_to_protection
 from src.recognizer import IMAGE_EXTENSIONS, VictimRecognizer, resolve_device
 from src.robustness import RobustnessEvaluator
+from src.upload_cloaker import cloak_uploaded_photo
 
 EVAL_DIR = Path(__file__).resolve().parent
 
@@ -305,9 +307,66 @@ def _cmd_roundtrip(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_cloak_photo(args: argparse.Namespace) -> int:
+    device = resolve_device(args.device)
+    res = cloak_uploaded_photo(
+        input_path=args.input,
+        output_path=args.output,
+        perturbation_path=args.perturbation,
+        strength=args.strength,
+        eps=args.eps,
+        detect_face=not args.no_align,
+        facenet_threshold=args.facenet_threshold,
+        enable_arcface=not args.no_arcface,
+        device=device,
+    )
+    print("Upload Photo Cloak Summary:")
+    print(f"  Output Path:         {res.output_path}")
+    print(f"  Perturbation Source: {res.perturbation_source} (ml_core={res.used_ml_core})")
+    print(f"  FaceNet Similarity:  {res.cosine_similarity:.4f}")
+    print(f"  Protection Score:    {res.protection_score:.1f}%")
+    print(f"  SSIM:                {res.ssim:.4f}")
+    print(f"  Protected:           {res.is_protected}")
+    return 0
+
+
+def _cmd_clipboard(args: argparse.Namespace) -> int:
+    device = resolve_device(args.device)
+    if args.watch:
+        watch_clipboard(
+            perturbation_path=args.perturbation,
+            strength=args.strength,
+            eps=args.eps,
+            detect_face=not args.no_align,
+            facenet_threshold=args.facenet_threshold,
+            enable_arcface=not args.no_arcface,
+            device=device,
+            poll_interval=args.poll_interval,
+            verbose=True,
+        )
+        return 0
+
+    res = cloak_clipboard_once(
+        perturbation_path=args.perturbation,
+        strength=args.strength,
+        eps=args.eps,
+        detect_face=not args.no_align,
+        facenet_threshold=args.facenet_threshold,
+        enable_arcface=not args.no_arcface,
+        device=device,
+    )
+    print(res.message)
+    if res.status in {"error", "missing_pywin32"}:
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Face-Cloak Evaluation CLI (recognizer comparison, robustness sweeps, round-trip)."
+        description=(
+            "Face-Cloak Evaluation CLI "
+            "(compare, robustness, roundtrip, cloak-photo, clipboard)."
+        )
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -362,6 +421,45 @@ def build_parser() -> argparse.ArgumentParser:
     rt_p.add_argument("--output-json", type=Path, default=None)
     _add_common_flags(rt_p)
 
+    # --- cloak-photo ---
+    cp_p = sub.add_parser(
+        "cloak-photo",
+        help="Cloak a single photo before uploading and report before/after protection score.",
+    )
+    cp_p.add_argument("--input", "-i", type=Path, required=True, help="Input photo (.png/.jpg)")
+    cp_p.add_argument("--output", "-o", type=Path, required=True, help="Output cloaked photo path")
+    cp_p.add_argument(
+        "--perturbation",
+        "-p",
+        type=Path,
+        default=None,
+        help="Optional perturbation.npy path (defaults to ml_core/outputs/perturbation.npy or synthetic)",
+    )
+    cp_p.add_argument("--strength", type=float, default=1.0)
+    cp_p.add_argument("--eps", type=float, default=None, help="Optional epsilon override in [0, 1]")
+    _add_common_flags(cp_p)
+
+    # --- clipboard ---
+    cb_p = sub.add_parser(
+        "clipboard",
+        help=(
+            "Cloak an image on the Windows clipboard (only protects images you cloak "
+            "before sharing, not remote screenshots)."
+        ),
+    )
+    mode_group = cb_p.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--once", action="store_true", help="Cloak the current clipboard image once and exit (default)"
+    )
+    mode_group.add_argument(
+        "--watch", action="store_true", help="Continuously watch the clipboard and cloak new images"
+    )
+    cb_p.add_argument("--perturbation", "-p", type=Path, default=None)
+    cb_p.add_argument("--strength", type=float, default=1.0)
+    cb_p.add_argument("--eps", type=float, default=None)
+    cb_p.add_argument("--poll-interval", type=float, default=0.75)
+    _add_common_flags(cb_p)
+
     return parser
 
 
@@ -376,6 +474,10 @@ def main() -> int:
             return _cmd_robustness(args)
         if args.command == "roundtrip":
             return _cmd_roundtrip(args)
+        if args.command == "cloak-photo":
+            return _cmd_cloak_photo(args)
+        if args.command == "clipboard":
+            return _cmd_clipboard(args)
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
         return 130

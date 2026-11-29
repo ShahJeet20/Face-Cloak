@@ -12,8 +12,9 @@ from typing import Any, Deque, Dict, Iterator, Optional, Tuple, Union
 import cv2
 import numpy as np
 
+from .camera import ThreadedCamera
 from .face_tracker import BBox, FaceRegion, FaceTracker
-from .perturbation import PerturbationApplier, load_perturbation
+from .perturbation import LiveGeneratorBackend, PerturbationApplier, load_perturbation
 from .virtual_cam import VirtualCameraOutput
 
 
@@ -36,6 +37,8 @@ class PipelineMetrics:
     face_bbox: Optional[BBox]
     enabled: bool
     strength: float
+    face_count: int = 0
+    face_bboxes: Tuple[BBox, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -49,14 +52,13 @@ class PipelineMetrics:
     def format_summary(self, use_rolling: bool = True) -> str:
         """Return a concise one-line telemetry summary for terminal logging."""
         state = "ON" if self.enabled else "OFF"
-        face_str = "YES" if self.face_detected else "NO"
         cap = self.avg_capture_ms if use_rolling else self.capture_ms
         det = self.avg_detect_ms if use_rolling else self.detect_ms
         app = self.avg_apply_ms if use_rolling else self.apply_ms
         vcam = self.avg_vcam_ms if use_rolling else self.vcam_ms
         tot = self.avg_total_ms if use_rolling else self.total_ms
         return (
-            f"[Cloak {state} | str={self.strength:.2f} | face={face_str}] "
+            f"[Cloak {state} | str={self.strength:.2f} | faces={self.face_count}] "
             f"FPS: {self.fps:5.1f} | "
             f"cap: {cap:5.2f}ms | det: {det:5.2f}ms | "
             f"app: {app:5.2f}ms | vcam: {vcam:5.2f}ms | total: {tot:5.2f}ms"
@@ -163,6 +165,13 @@ class CloakPipeline:
         max_strength: float = 2.0,
         no_vcam: bool = False,
         mode: str = "bbox",
+        anti_flicker: bool = False,
+        temporal_alpha: float = 0.65,
+        max_faces: int = 1,
+        adaptive_blend: bool = False,
+        async_capture: bool = False,
+        generator_path: Optional[Union[str, Path]] = None,
+        generator_backend: Optional[Any] = None,
         use_camera: bool = True,
         telemetry_window: int = 30,
         detect_max_width: int = 320,
@@ -171,6 +180,13 @@ class CloakPipeline:
         vcam: Optional[VirtualCameraOutput] = None,
         capture: Optional[Any] = None,
     ) -> None:
+        if generator_backend is not None:
+            self.generator: Optional[Any] = generator_backend
+        elif generator_path is not None:
+            self.generator = LiveGeneratorBackend(generator_path)
+        else:
+            self.generator = None
+
         if applier is None:
             if perturbation_array is not None:
                 applier = PerturbationApplier(
@@ -180,6 +196,9 @@ class CloakPipeline:
                     base_epsilon=base_epsilon,
                     min_strength=min_strength,
                     max_strength=max_strength,
+                    anti_flicker=anti_flicker,
+                    temporal_alpha=temporal_alpha,
+                    adaptive_blend=adaptive_blend,
                 )
             elif perturbation_path is not None:
                 pert_bgr = load_perturbation(perturbation_path, input_color_space="RGB")
@@ -190,10 +209,25 @@ class CloakPipeline:
                     base_epsilon=base_epsilon,
                     min_strength=min_strength,
                     max_strength=max_strength,
+                    anti_flicker=anti_flicker,
+                    temporal_alpha=temporal_alpha,
+                    adaptive_blend=adaptive_blend,
+                )
+            elif self.generator is not None:
+                applier = PerturbationApplier(
+                    perturbation_bgr=np.zeros((160, 160, 3), dtype=np.float32),
+                    strength=strength,
+                    enabled=enabled,
+                    base_epsilon=base_epsilon,
+                    min_strength=min_strength,
+                    max_strength=max_strength,
+                    anti_flicker=anti_flicker,
+                    temporal_alpha=temporal_alpha,
+                    adaptive_blend=adaptive_blend,
                 )
             else:
                 raise ValueError(
-                    "Provide either 'perturbation_path', 'perturbation_array', or 'applier'."
+                    "Provide either 'perturbation_path', 'perturbation_array', 'generator_path', or 'applier'."
                 )
 
         self.camera_index = int(camera_index)
@@ -201,11 +235,17 @@ class CloakPipeline:
         self.height = int(height)
         self.target_fps = int(fps)
         self.use_camera = bool(use_camera)
+        self.async_capture = bool(async_capture)
 
         self.tracker = (
             tracker
             if tracker is not None
-            else FaceTracker(mode=mode, ema_alpha=ema_alpha, detect_max_width=detect_max_width)
+            else FaceTracker(
+                mode=mode,
+                ema_alpha=ema_alpha,
+                detect_max_width=detect_max_width,
+                max_faces=max_faces,
+            )
         )
         self.applier = applier
         self.vcam = (
@@ -221,6 +261,7 @@ class CloakPipeline:
 
         self._capture: Optional[Any] = capture
         self._owns_capture: bool = capture is None
+        self._threaded_cam: Optional[ThreadedCamera] = None
         self._telemetry = _RollingTelemetry(window_size=telemetry_window)
         self._is_open = False
 
@@ -250,6 +291,28 @@ class CloakPipeline:
 
     def set_strength(self, value: float) -> None:
         self.applier.strength = value
+
+    @property
+    def anti_flicker(self) -> bool:
+        return self.applier.anti_flicker
+
+    @anti_flicker.setter
+    def anti_flicker(self, value: bool) -> None:
+        self.applier.anti_flicker = value
+
+    def set_anti_flicker(self, value: bool) -> None:
+        self.applier.anti_flicker = value
+
+    @property
+    def adaptive_blend(self) -> bool:
+        return self.applier.adaptive_blend
+
+    @adaptive_blend.setter
+    def adaptive_blend(self, value: bool) -> None:
+        self.applier.adaptive_blend = value
+
+    def set_adaptive_blend(self, value: bool) -> None:
+        self.applier.adaptive_blend = value
 
     def update_perturbation(
         self,
@@ -301,12 +364,23 @@ class CloakPipeline:
                 self.vcam.width = actual_w
                 self.vcam.height = actual_h
 
+        if self.async_capture and self._capture is not None and self._threaded_cam is None:
+            self._threaded_cam = ThreadedCamera(
+                capture=self._capture,
+                owns_capture=self._owns_capture,
+            ).start()
+
         self.vcam.open()
         self._is_open = True
 
     def close(self) -> None:
-        """Release webcam, virtual camera, and face tracker resources."""
-        if self._capture is not None and self._owns_capture:
+        """Release webcam, background capture thread, virtual camera, and tracker."""
+        if self._threaded_cam is not None:
+            self._threaded_cam.release()
+            self._threaded_cam = None
+            if self._owns_capture:
+                self._capture = None
+        elif self._capture is not None and self._owns_capture:
             self._capture.release()
             self._capture = None
         self.vcam.close()
@@ -327,15 +401,18 @@ class CloakPipeline:
         frame: Optional[np.ndarray] = None,
         compute_amplified: bool = True,
     ) -> FrameResult:
-        """Capture (if ``frame`` is None), detect face, apply cloak, and stream to vcam."""
+        """Capture (if ``frame`` is None), detect faces, apply cloak, and stream to vcam."""
         t_total_start = time.perf_counter()
 
         # 1. Capture stage
         if frame is None:
             t_cap_start = time.perf_counter()
-            if self._capture is None:
+            if self._threaded_cam is not None:
+                ok, captured = self._threaded_cam.read(timeout=2.0)
+            elif self._capture is not None:
+                ok, captured = self._capture.read()
+            else:
                 raise RuntimeError("Pipeline camera is not open. Call open() or pass a frame.")
-            ok, captured = self._capture.read()
             if not ok or captured is None:
                 raise RuntimeError("Failed to read frame from webcam.")
             raw_frame = captured
@@ -344,17 +421,39 @@ class CloakPipeline:
             raw_frame = frame
             capture_ms = 0.0
 
-        # 2. Face detection + EMA smoothing stage
+        # 2. Face detection + per-face temporal smoothing stage
         t_det_start = time.perf_counter()
-        face_region: Optional[FaceRegion] = self.tracker.update(raw_frame)
+        if hasattr(self.tracker, "update_many"):
+            regions = self.tracker.update_many(raw_frame)
+        else:
+            single = self.tracker.update(raw_frame)
+            regions = [single] if single is not None else []
         detect_ms = (time.perf_counter() - t_det_start) * 1000.0
 
-        bbox = face_region.bbox if face_region is not None else None
+        primary_bbox = regions[0].bbox if regions else None
 
-        # 3. Perturbation application + amplified visualization stage
+        # 3. Optional live generator + perturbation application stage
         t_app_start = time.perf_counter()
-        cloaked_frame, amplified_pert = self.applier.apply(
-            raw_frame, bbox, compute_amplified=compute_amplified
+        per_face_perts: Optional[list[Optional[np.ndarray]]] = None
+        if self.generator is not None and regions and self.applier.enabled and self.applier.strength > 0.0:
+            frame_h, frame_w = raw_frame.shape[:2]
+            per_face_perts = []
+            for reg in regions:
+                rx, ry, rw, rh = reg.bbox
+                x1 = max(0, rx)
+                y1 = max(0, ry)
+                x2 = min(frame_w, rx + rw)
+                y2 = min(frame_h, ry + rh)
+                if x2 > x1 and y2 > y1:
+                    per_face_perts.append(self.generator.generate_bgr(raw_frame[y1:y2, x1:x2]))
+                else:
+                    per_face_perts.append(None)
+
+        cloaked_frame, amplified_pert = self.applier.apply_many(
+            raw_frame,
+            regions,
+            compute_amplified=compute_amplified,
+            per_face_perturbations=per_face_perts,
         )
         apply_ms = (time.perf_counter() - t_app_start) * 1000.0
 
@@ -390,10 +489,12 @@ class CloakPipeline:
             avg_apply_ms=avg_app,
             avg_vcam_ms=avg_vcam,
             avg_total_ms=avg_tot,
-            face_detected=face_region is not None,
-            face_bbox=bbox,
+            face_detected=bool(regions),
+            face_bbox=primary_bbox,
             enabled=self.applier.enabled,
             strength=self.applier.strength,
+            face_count=len(regions),
+            face_bboxes=tuple(r.bbox for r in regions),
         )
 
         return FrameResult(

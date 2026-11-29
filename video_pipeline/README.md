@@ -54,6 +54,12 @@ pip install -r requirements.txt
 ```powershell
 python scripts/make_dummy_perturbation.py
 python main.py --no-vcam
+
+# Phase 2: Landmark-warped mesh mode with temporal anti-flicker stabilization
+python main.py --no-vcam --mode mesh --anti-flicker
+
+# Phase 3: Multi-face + adaptive luminance blending + threaded capture (+ optional generator)
+python main.py --no-vcam --mode mesh --anti-flicker --max-faces 2 --adaptive-blend --async-capture
 ```
 
 #### Debug Window Controls

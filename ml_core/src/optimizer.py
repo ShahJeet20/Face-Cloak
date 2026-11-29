@@ -16,12 +16,12 @@ from tqdm import tqdm
 
 from .diff_jpeg import DiffJPEG
 from .eot import EoTPipeline
-from .models import FaceEncoder
+from .models import EnsembleFaceEncoder, FaceEncoder
 
 
 @dataclass(slots=True)
 class OptimizationConfig:
-    """Configuration for PGD / Adam-PGD universal perturbation optimization."""
+    """Configuration for PGD / Adam-PGD / Generator adversarial optimization."""
 
     eps: float = 16.0 / 255.0
     steps: int = 100
@@ -33,6 +33,7 @@ class OptimizationConfig:
     use_diff_jpeg: bool = True
     jpeg_quality_range: Tuple[int, int] = (50, 95)
     seed: int = 42
+    mode: str = "pgd"  # "pgd" | "universal" | "generator"
 
 
 @dataclass(slots=True)
@@ -52,9 +53,11 @@ class OptimizationResult:
     perturbation_path: Optional[Path] = None
     metadata_path: Optional[Path] = None
     preview_path: Optional[Path] = None
+    generator_path: Optional[Path] = None
+    model_metrics: Optional[Dict[str, Dict[str, float]]] = None
 
     def to_metadata_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "clean_cosine_similarity": float(self.clean_cosine_similarity),
             "cloaked_cosine_similarity": float(self.cloaked_cosine_similarity),
             "robust_cloaked_cosine_similarity": float(self.robust_cloaked_cosine_similarity),
@@ -67,6 +70,43 @@ class OptimizationResult:
             "perturbation_dtype": str(self.perturbation_npy.dtype),
             "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
         }
+        if self.model_metrics is not None:
+            payload["model_metrics"] = self.model_metrics
+        return payload
+
+
+class PerturbationGenerator(nn.Module):
+    """Lightweight neural perturbation generator outputting [-eps, eps] deltas."""
+
+    def __init__(self, eps: float = 16.0 / 255.0, base_channels: int = 24) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        c = int(base_channels)
+        self.enc1 = nn.Sequential(
+            nn.Conv2d(3, c, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.enc2 = nn.Sequential(
+            nn.Conv2d(c, c * 2, kernel_size=3, stride=2, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.bottleneck = nn.Sequential(
+            nn.Conv2d(c * 2, c * 2, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.dec = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+            nn.Conv2d(c * 2, c, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True),
+        )
+        self.head = nn.Conv2d(c, 3, kernel_size=3, stride=1, padding=1)
+
+    def forward(self, images_01: torch.Tensor) -> torch.Tensor:
+        e1 = self.enc1(images_01)
+        e2 = self.enc2(e1)
+        b = self.bottleneck(e2)
+        d = self.dec(b) + e1
+        return self.eps * torch.tanh(self.head(d))
 
 
 def _build_default_lpips(device: torch.device) -> nn.Module:
@@ -147,6 +187,10 @@ class AdversarialOptimizer:
             )
         if self.config.eps <= 0.0:
             raise ValueError(f"eps must be > 0, got {self.config.eps}.")
+        if self.config.mode not in ("pgd", "universal", "generator"):
+            raise ValueError(
+                f"Unsupported mode '{self.config.mode}'. Use 'pgd', 'universal', or 'generator'."
+            )
 
         self.device = device if device is not None else next(encoder.parameters()).device
         self.encoder = encoder.to(self.device).eval()
@@ -177,26 +221,61 @@ class AdversarialOptimizer:
         return 1.0 - self._ssim_fn(cloaked_01, clean_01)
 
     @torch.no_grad()
+    def _prepare_targets(self, images: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
+        batch_size = max(1, self.config.batch_size)
+        if isinstance(self.encoder, EnsembleFaceEncoder):
+            return [c.to(self.device) for c in self.encoder.compute_centroids(images, batch_size=batch_size)]
+        return self.encoder.compute_centroid(images, batch_size=batch_size).to(self.device)
+
+    def _compute_similarity_loss(
+        self,
+        images_01: torch.Tensor,
+        targets: Union[torch.Tensor, List[torch.Tensor]],
+    ) -> torch.Tensor:
+        if isinstance(self.encoder, EnsembleFaceEncoder):
+            assert isinstance(targets, list)
+            total, _ = self.encoder.weighted_cosine_similarity(images_01, targets)
+            return total
+        assert isinstance(targets, torch.Tensor)
+        emb = self.encoder.embed(images_01)
+        return (emb * targets).sum(dim=1).mean()
+
+    @torch.no_grad()
     def _evaluate(
         self,
         images_01: torch.Tensor,
-        centroid: torch.Tensor,
+        targets: Union[torch.Tensor, List[torch.Tensor]],
         delta: torch.Tensor,
         eval_lpips: bool = True,
-    ) -> Tuple[float, float, float, float, Optional[float]]:
+    ) -> Tuple[float, float, float, float, Optional[float], Optional[Dict[str, Dict[str, float]]]]:
         """Measure clean vs. cloaked cosine similarity, robust similarity, SSIM, and LPIPS."""
         imgs = images_01.to(self.device)
-        clean_emb = self.encoder.embed(imgs)
-        clean_cos = float((clean_emb * centroid).sum(dim=1).mean().item())
-
         cloaked = torch.clamp(imgs + delta, 0.0, 1.0)
-        cloaked_emb = self.encoder.embed(cloaked)
-        cloaked_cos = float((cloaked_emb * centroid).sum(dim=1).mean().item())
-
-        # Also verify robustness under deterministic DiffJPEG Q=75 + EoT pass.
         robust_input = self.diff_jpeg(cloaked, quality=75) if self.diff_jpeg is not None else cloaked
-        robust_emb = self.encoder.embed(self.eot(robust_input))
-        robust_cos = float((robust_emb * centroid).sum(dim=1).mean().item())
+        robust_aug = self.eot(robust_input)
+
+        model_metrics: Optional[Dict[str, Dict[str, float]]] = None
+        if isinstance(self.encoder, EnsembleFaceEncoder):
+            assert isinstance(targets, list)
+            clean_t, clean_per = self.encoder.weighted_cosine_similarity(imgs, targets)
+            cloak_t, cloak_per = self.encoder.weighted_cosine_similarity(cloaked, targets)
+            robust_t, robust_per = self.encoder.weighted_cosine_similarity(robust_aug, targets)
+            clean_cos = float(clean_t.item())
+            cloaked_cos = float(cloak_t.item())
+            robust_cos = float(robust_t.item())
+            model_metrics = {
+                name: {
+                    "clean_cosine_similarity": float(clean_per[name].item()),
+                    "cloaked_cosine_similarity": float(cloak_per[name].item()),
+                    "robust_cloaked_cosine_similarity": float(robust_per[name].item()),
+                }
+                for name in clean_per
+            }
+        else:
+            assert isinstance(targets, torch.Tensor)
+            clean_cos = float((self.encoder.embed(imgs) * targets).sum(dim=1).mean().item())
+            cloaked_cos = float((self.encoder.embed(cloaked) * targets).sum(dim=1).mean().item())
+            robust_cos = float((self.encoder.embed(robust_aug) * targets).sum(dim=1).mean().item())
 
         final_ssim = float(self._ssim_fn(cloaked, imgs).item())
 
@@ -205,7 +284,7 @@ class AdversarialOptimizer:
             lpips_fn = self._get_lpips_fn()
             final_lpips = float(lpips_fn(2.0 * cloaked - 1.0, 2.0 * imgs - 1.0).mean().item())
 
-        return clean_cos, cloaked_cos, robust_cos, final_ssim, final_lpips
+        return clean_cos, cloaked_cos, robust_cos, final_ssim, final_lpips, model_metrics
 
     def optimize(
         self,
@@ -214,7 +293,7 @@ class AdversarialOptimizer:
         show_progress: bool = True,
         eval_lpips: bool = True,
     ) -> OptimizationResult:
-        """Optimize a single universal perturbation (1, 3, 160, 160) across enrolled crops."""
+        """Optimize a universal perturbation (PGD or neural generator) across enrolled crops."""
         if enrollment_images_01.ndim != 4 or enrollment_images_01.shape[1:] != (3, 160, 160):
             raise ValueError(
                 f"Expected enrollment tensor of shape (N, 3, 160, 160), got {tuple(enrollment_images_01.shape)}."
@@ -226,17 +305,24 @@ class AdversarialOptimizer:
 
         images = enrollment_images_01.to(self.device)
         n_images = images.shape[0]
-        centroid = self.encoder.compute_centroid(images, batch_size=max(1, cfg.batch_size)).to(
-            self.device
-        )
+        targets = self._prepare_targets(images)
 
-        # Tiny symmetric initialization inside [-0.05*eps, 0.05*eps]
-        delta = (torch.rand((1, 3, 160, 160), device=self.device) * 2.0 - 1.0) * (0.05 * cfg.eps)
-        delta.requires_grad_(True)
-        adam = torch.optim.Adam([delta], lr=cfg.lr)
+        use_generator = cfg.mode == "generator"
+        generator: Optional[PerturbationGenerator] = None
+        delta: Optional[torch.Tensor] = None
+
+        if use_generator:
+            generator = PerturbationGenerator(eps=cfg.eps).to(self.device)
+            adam = torch.optim.Adam(generator.parameters(), lr=cfg.lr)
+            best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
+        else:
+            # Tiny symmetric initialization inside [-0.05*eps, 0.05*eps]
+            delta = (torch.rand((1, 3, 160, 160), device=self.device) * 2.0 - 1.0) * (0.05 * cfg.eps)
+            delta.requires_grad_(True)
+            adam = torch.optim.Adam([delta], lr=cfg.lr)
+            best_delta = delta.detach().clone()
 
         best_loss = float("inf")
-        best_delta = delta.detach().clone()
         loss_history: List[float] = []
 
         iterator = tqdm(range(cfg.steps), desc="Optimizing cloak", disable=not show_progress)
@@ -249,15 +335,20 @@ class AdversarialOptimizer:
 
             adam.zero_grad()
 
-            cloaked = torch.clamp(batch + delta, 0.0, 1.0)
+            if use_generator:
+                assert generator is not None
+                step_delta = generator(batch)
+                cloaked = torch.clamp(batch + step_delta, 0.0, 1.0)
+            else:
+                assert delta is not None
+                cloaked = torch.clamp(batch + delta, 0.0, 1.0)
 
             cos_accum = torch.zeros((), device=self.device)
             for _ in range(max(1, cfg.eot_samples)):
                 aug = self.eot(cloaked)
                 if self.diff_jpeg is not None:
                     aug = self.diff_jpeg(aug)
-                emb = self.encoder.embed(aug)
-                cos_accum = cos_accum + (emb * centroid).sum(dim=1).mean()
+                cos_accum = cos_accum + self._compute_similarity_loss(aug, targets)
 
             cos_loss = cos_accum / float(max(1, cfg.eot_samples))
             perc_loss = self._compute_perceptual_penalty(cloaked, batch)
@@ -267,12 +358,19 @@ class AdversarialOptimizer:
             adam.step()
 
             with torch.no_grad():
-                delta.clamp_(-cfg.eps, cfg.eps)
                 loss_val = float(total_loss.item())
                 loss_history.append(loss_val)
-                if loss_val < best_loss:
-                    best_loss = loss_val
-                    best_delta = delta.detach().clone()
+                if use_generator:
+                    assert generator is not None
+                    if loss_val < best_loss:
+                        best_loss = loss_val
+                        best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
+                else:
+                    assert delta is not None
+                    delta.clamp_(-cfg.eps, cfg.eps)
+                    if loss_val < best_loss:
+                        best_loss = loss_val
+                        best_delta = delta.detach().clone()
 
             if show_progress:
                 iterator.set_postfix(
@@ -281,8 +379,16 @@ class AdversarialOptimizer:
                     loss=f"{loss_val:.3f}",
                 )
 
-        clean_cos, cloaked_cos, robust_cos, final_ssim, final_lpips = self._evaluate(
-            images, centroid, best_delta, eval_lpips=eval_lpips
+        if use_generator:
+            assert generator is not None
+            generator.load_state_dict(best_state)
+            generator.eval()
+            with torch.no_grad():
+                gen_deltas = generator(images)
+                best_delta = gen_deltas.mean(dim=0, keepdim=True).clamp(-cfg.eps, cfg.eps)
+
+        clean_cos, cloaked_cos, robust_cos, final_ssim, final_lpips, model_metrics = self._evaluate(
+            images, targets, best_delta, eval_lpips=eval_lpips
         )
         runtime_sec = time.perf_counter() - t_start
 
@@ -304,6 +410,7 @@ class AdversarialOptimizer:
             eps=cfg.eps,
             runtime_sec=runtime_sec,
             loss_history=loss_history,
+            model_metrics=model_metrics,
         )
 
         if output_dir is not None:
@@ -317,12 +424,18 @@ class AdversarialOptimizer:
             meta_path = out_dir / "metadata.json"
             meta_payload = result.to_metadata_dict()
             meta_payload["config"] = asdict(cfg)
+            meta_payload["encoder"] = self.encoder.name
             meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
             result.metadata_path = meta_path
 
             preview_path = out_dir / "preview.png"
             save_preview_image(images[:1], best_delta, preview_path)
             result.preview_path = preview_path
+
+            if use_generator and generator is not None:
+                gen_path = out_dir / "generator.pt"
+                torch.save(generator.state_dict(), gen_path)
+                result.generator_path = gen_path
 
         return result
 

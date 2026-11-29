@@ -18,6 +18,7 @@ EVAL_DIR = Path(__file__).resolve().parent.parent
 if str(EVAL_DIR) not in sys.path:
     sys.path.insert(0, str(EVAL_DIR))
 
+from src.clipboard_cloaker import cloak_clipboard_once, watch_clipboard  # noqa: E402
 from src.protection_score import (  # noqa: E402
     ProtectionScorer,
     compute_ssim,
@@ -25,6 +26,7 @@ from src.protection_score import (  # noqa: E402
 )
 from src.recognizer import FaceNetBackend, VictimRecognizer  # noqa: E402
 from src.robustness import RobustnessConfig, RobustnessEvaluator  # noqa: E402
+from src.upload_cloaker import cloak_uploaded_photo  # noqa: E402
 
 
 class _DummyBackbone(nn.Module):
@@ -66,11 +68,29 @@ def _make_synthetic_bgr(seed: int = 0, size: int = 160) -> np.ndarray:
     return base
 
 
+def _make_structured_bgr(variant: int, size: int = 160) -> np.ndarray:
+    """Create spatially distinct BGR patterns so pooled CNN features diverge strongly."""
+    img = np.full((size, size, 3), 20, dtype=np.uint8)
+    half = size // 2
+    quarter = size // 4
+    if variant == 0:
+        img[:half, :half] = (235, 190, 40)
+        img[:half, half:] = (30, 60, 220)
+        img[half:, :half] = (25, 180, 70)
+    else:
+        img[half:, half:] = (40, 180, 240)
+        for r in range(0, size, quarter):
+            for c in range(0, size, quarter):
+                if ((r // quarter) + (c // quarter)) % 2 == 0 and not (r >= half and c >= half):
+                    img[r : r + quarter, c : c + quarter] = (230, 40, 200)
+    return img
+
+
 class TestVictimRecognizer(unittest.TestCase):
     def test_identical_vs_different_images_and_folder_compare(self) -> None:
         rec = _make_recognizer()
-        img_a = _make_synthetic_bgr(seed=1)
-        img_b = np.clip(255 - img_a, 0, 255).astype(np.uint8)
+        img_a = _make_structured_bgr(variant=0)
+        img_b = _make_structured_bgr(variant=1)
 
         same = rec.compare_images(img_a, img_a, detect_face=False)
         self.assertIsNotNone(same.facenet_similarity)
@@ -189,6 +209,134 @@ class TestRobustnessEvaluator(unittest.TestCase):
             self.assertIsNotNone(rt.before_facenet_similarity)
             self.assertIsNotNone(rt.roundtrip_facenet_similarity)
             self.assertLess(rt.roundtrip_ssim, 1.0)
+
+
+class TestUploadCloaker(unittest.TestCase):
+    def test_upload_cloaker_synthetic_and_explicit_perturbation_fallback(self) -> None:
+        from PIL import Image
+
+        rec = _make_recognizer()
+        img_bgr = _make_structured_bgr(variant=0, size=160)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            in_png = root / "input.png"
+            out_png = root / "out" / "cloaked.png"
+            out_jpg = root / "out" / "cloaked_from_npy.jpg"
+            cv2.imwrite(str(in_png), img_bgr)
+
+            # 1) Synthetic perturbation fallback when no perturbation.npy is present
+            with mock.patch("src.upload_cloaker._resolve_perturbation_path", return_value=None):
+                res_syn = cloak_uploaded_photo(
+                    in_png,
+                    out_png,
+                    perturbation_path=None,
+                    strength=1.0,
+                    detect_face=False,
+                    recognizer=rec,
+                )
+
+            self.assertTrue(out_png.is_file())
+            self.assertEqual(res_syn.output_path, str(out_png))
+            self.assertEqual(res_syn["output_path"], str(out_png))
+            self.assertGreaterEqual(res_syn.protection_score, 0.0)
+            self.assertLessEqual(res_syn.protection_score, 100.0)
+            self.assertLess(res_syn.ssim, 1.0)
+            self.assertFalse(res_syn.used_ml_core)
+            self.assertEqual(res_syn.perturbation_source, "synthetic")
+            self.assertFalse(np.array_equal(cv2.imread(str(out_png)), img_bgr))
+
+            # 2) Explicit perturbation.npy + standalone fallback when ml_core is not importable
+            pert_path = root / "perturbation.npy"
+            rng = np.random.default_rng(7)
+            pert_rgb = rng.uniform(-1.0, 1.0, size=(160, 160, 3)).astype(np.float32)
+            np.save(pert_path, pert_rgb)
+            (root / "metadata.json").write_text('{"eps": 0.062745}', encoding="utf-8")
+
+            with mock.patch.dict(sys.modules, {"ml_core": None, "ml_core.src": None, "ml_core.src.optimizer": None}):
+                res_npy = cloak_uploaded_photo(
+                    in_png,
+                    out_jpg,
+                    perturbation_path=pert_path,
+                    strength=1.0,
+                    detect_face=False,
+                    recognizer=rec,
+                )
+
+            self.assertTrue(out_jpg.is_file())
+            self.assertFalse(res_npy.used_ml_core)
+            self.assertEqual(res_npy.perturbation_source, str(pert_path))
+            self.assertIsInstance(res_npy.is_protected, bool)
+            with Image.open(out_jpg) as saved:
+                self.assertEqual(saved.size, (160, 160))
+
+            with self.assertRaises(FileNotFoundError):
+                cloak_uploaded_photo(root / "missing.png", out_png, recognizer=rec)
+
+
+class TestClipboardCloaker(unittest.TestCase):
+    def test_clipboard_once_writes_dib_and_handles_edge_cases(self) -> None:
+        from PIL import Image
+
+        rec = _make_recognizer()
+        img_bgr = _make_structured_bgr(variant=0, size=160)
+        pil_in = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB), mode="RGB")
+
+        fake_win32 = mock.MagicMock()
+        fake_win32.CF_DIB = 8
+
+        # 1) Normal image on clipboard -> cloaked DIB written back
+        with (
+            mock.patch("src.clipboard_cloaker.win32clipboard", fake_win32),
+            mock.patch("src.clipboard_cloaker.ImageGrab.grabclipboard", return_value=pil_in),
+            mock.patch("src.upload_cloaker._resolve_perturbation_path", return_value=None),
+        ):
+            res = cloak_clipboard_once(
+                strength=1.0,
+                detect_face=False,
+                recognizer=rec,
+            )
+
+        self.assertEqual(res.status, "cloaked")
+        self.assertIsNotNone(res.metrics)
+        fake_win32.OpenClipboard.assert_called_once()
+        fake_win32.EmptyClipboard.assert_called_once()
+        fake_win32.CloseClipboard.assert_called_once()
+        fmt, dib_bytes = fake_win32.SetClipboardData.call_args[0]
+        self.assertEqual(fmt, 8)
+        self.assertEqual(int.from_bytes(dib_bytes[:4], "little"), 40)
+
+        # 2) Non-image clipboard content -> graceful no_image status
+        with (
+            mock.patch("src.clipboard_cloaker.win32clipboard", fake_win32),
+            mock.patch("src.clipboard_cloaker.ImageGrab.grabclipboard", return_value=None),
+        ):
+            res_empty = cloak_clipboard_once(detect_face=False, recognizer=rec)
+        self.assertEqual(res_empty.status, "no_image")
+
+        # 3) Missing pywin32 -> graceful missing_pywin32 status
+        with mock.patch("src.clipboard_cloaker.win32clipboard", None):
+            res_missing = cloak_clipboard_once(detect_face=False, recognizer=rec)
+        self.assertEqual(res_missing.status, "missing_pywin32")
+
+        # 4) Watch mode deduplicates repeated clipboard image
+        fake_win32.reset_mock()
+        with (
+            mock.patch("src.clipboard_cloaker.win32clipboard", fake_win32),
+            mock.patch(
+                "src.clipboard_cloaker.ImageGrab.grabclipboard",
+                side_effect=[pil_in, pil_in],
+            ),
+            mock.patch("src.upload_cloaker._resolve_perturbation_path", return_value=None),
+        ):
+            count = watch_clipboard(
+                detect_face=False,
+                recognizer=rec,
+                poll_interval=0.0,
+                max_iterations=2,
+                verbose=False,
+            )
+        self.assertEqual(count, 1)
 
 
 if __name__ == "__main__":

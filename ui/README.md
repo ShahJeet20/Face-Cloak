@@ -61,14 +61,16 @@ ui/
 ├── src/
 │   ├── __init__.py
 │   ├── controls.py           # Sidebar widgets (toggle, slider, score cards, telemetry)
+│   ├── upload_tab.py         # Phase 2 Photo Upload Cloaker tab + background worker
 │   ├── video_panels.py       # 3-panel video strip + cosine similarity badge
 │   ├── worker.py             # QThread workers (PipelineWorker, ScorerWorker, RecordingController)
-│   └── main_window.py        # QMainWindow wiring all components
+│   └── main_window.py        # QMainWindow wiring Live Video + Photo Upload tabs
 ├── tests/
 │   ├── __init__.py
 │   └── test_ui.py            # Headless unit tests (QT_QPA_PLATFORM=offscreen)
 └── pitch/
     ├── slides_outline.md     # 9-slide deck outline
+    ├── roadmap_slide.md      # Phase 2 engineering roadmap slide
     ├── demo_script.md        # 3-minute live demo script + fallback plan
     └── qa_prep.md            # 10 anticipated Q&A pairs
 ```
@@ -154,7 +156,7 @@ Tests covered:
 
 ---
 
-## Phase 2 (not yet implemented)
+## Phase 2 Implemented
 
-- `src/upload_tab.py` — Photo upload cloaker tab wrapping `ml_core.optimizer.cloak_image()`
-- `pitch/roadmap_slide.md` — Visual roadmap for the pitch deck
+- `src/upload_tab.py` — Dark-mode **Photo Upload Cloaker** tab wrapping `evaluation/src/upload_cloaker.py` on a background `QThread` (with `--mock` fallback), drag-and-drop/browse, Original vs. Cloaked preview, before/after Cosine Similarity, Protection Score, SSIM badges, and Save Cloaked Photo.
+- `pitch/roadmap_slide.md` — Engineering roadmap slide covering GPU acceleration (`ONNX Runtime`), stronger ensembles (`ArcFace` + `AdaFace`), one-click Windows installer, and cross-platform virtual camera testing.

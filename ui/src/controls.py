@@ -14,6 +14,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -368,15 +370,23 @@ class ControlPanel(QWidget):
     # Re-emit from children for external wiring convenience
     cloak_toggled = Signal(bool)
     strength_changed = Signal(float)
+    mode_changed = Signal(str)
+    anti_flicker_changed = Signal(bool)
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(
+        self,
+        initial_mode: str = "mesh",
+        initial_anti_flicker: bool = True,
+        perturbation_label: str = "Mock / Synthetic",
+        parent: QWidget | None = None,
+    ):
         super().__init__(parent)
         self.setFixedWidth(290)
         self.setStyleSheet("ControlPanel { background-color: #1e1e1e; }")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 16, 12, 16)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
         # Header
         header = QLabel("FaceCloak")
@@ -395,6 +405,39 @@ class ControlPanel(QWidget):
         self.strength_slider = StrengthSlider(default=1.0)
         self.strength_slider.strength_changed.connect(self.strength_changed)
         layout.addWidget(self.strength_slider)
+
+        # Phase 2: Tracking Mode (Mesh / BBox) + Anti-Flicker
+        mode_row = QHBoxLayout()
+        mode_lbl = QLabel("Mode")
+        mode_lbl.setStyleSheet(_LABEL_STYLE)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Mesh (Phase 2)", "mesh")
+        self.mode_combo.addItem("BBox (Phase 1)", "bbox")
+        idx = self.mode_combo.findData(initial_mode)
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+        self.mode_combo.setStyleSheet(
+            "QComboBox { background-color: #2a2a2a; color: #f0f0f0; border: 1px solid #3a3a3a; "
+            "border-radius: 5px; padding: 4px 8px; font-size: 11px; }"
+            "QComboBox::drop-down { border: none; }"
+        )
+        self.mode_combo.currentIndexChanged.connect(
+            lambda _i: self.mode_changed.emit(str(self.mode_combo.currentData()))
+        )
+        mode_row.addWidget(mode_lbl)
+        mode_row.addWidget(self.mode_combo, 1)
+        layout.addLayout(mode_row)
+
+        self.anti_flicker_cb = QCheckBox("Anti-Flicker Stabilization")
+        self.anti_flicker_cb.setChecked(bool(initial_anti_flicker))
+        self.anti_flicker_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
+        self.anti_flicker_cb.toggled.connect(self.anti_flicker_changed)
+        layout.addWidget(self.anti_flicker_cb)
+
+        self.pert_status_label = QLabel(f"Cloak: {perturbation_label}")
+        self.pert_status_label.setStyleSheet("color: #9e9e9e; font-size: 10px;")
+        self.pert_status_label.setWordWrap(True)
+        layout.addWidget(self.pert_status_label)
 
         layout.addWidget(_make_separator())
 

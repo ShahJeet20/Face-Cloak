@@ -62,7 +62,29 @@ def _build_dark_palette() -> QPalette:
     return palette
 
 
-def parse_args() -> argparse.Namespace:
+def resolve_perturbation_path(
+    explicit_path: Optional[str] = None,
+    repo_root: str = _REPO_ROOT,
+) -> tuple[Optional[str], str]:
+    """Auto-discover ml_core's trained perturbation or fall back to video_pipeline dummy."""
+    if explicit_path:
+        return explicit_path, os.path.basename(explicit_path)
+
+    candidates = [
+        (os.path.join(repo_root, "ml_core", "output", "my_cloak", "perturbation.npy"), "ml_core/output/my_cloak/perturbation.npy"),
+        (os.path.join(repo_root, "ml_core", "output", "perturbation.npy"), "ml_core/output/perturbation.npy"),
+        (os.path.join(repo_root, "ml_core", "outputs", "my_cloak", "perturbation.npy"), "ml_core/outputs/my_cloak/perturbation.npy"),
+        (os.path.join(repo_root, "ml_core", "outputs", "perturbation.npy"), "ml_core/outputs/perturbation.npy"),
+        (os.path.join(repo_root, "video_pipeline", "perturbation.npy"), "video_pipeline/perturbation.npy (dummy)"),
+    ]
+    for abs_path, label in candidates:
+        if os.path.isfile(abs_path):
+            return abs_path, label
+
+    return None, "synthetic fallback (no perturbation.npy found)"
+
+
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="facecloak-ui",
         description="FaceCloak — Adversarial Cloaking Dashboard (Person 4)",
@@ -82,7 +104,20 @@ def parse_args() -> argparse.Namespace:
         "--perturbation",
         metavar="PATH",
         default=None,
-        help="Path to perturbation.npy (float32, shape 160×160×3, range [-1,1]).",
+        help="Path to perturbation.npy (auto-discovers ml_core output if omitted).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("bbox", "mesh"),
+        default="mesh",
+        help="Face tracking & perturbation application mode (default: mesh).",
+    )
+    parser.add_argument(
+        "--anti-flicker",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        dest="anti_flicker",
+        help="Enable temporal anti-flicker stabilization (default: enabled).",
     )
     parser.add_argument(
         "--camera",
@@ -123,11 +158,16 @@ def parse_args() -> argparse.Namespace:
         dest="scorer_throttle",
         help="Run ProtectionScorer every N frames (default: 8).",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
+    pert_path, pert_source = resolve_perturbation_path(args.perturbation, _REPO_ROOT)
+    print(
+        f"[FaceCloak] Mode={args.mode} | AntiFlicker={args.anti_flicker} "
+        f"| Mock={args.mock} | Perturbation={pert_path or 'None'} ({pert_source})"
+    )
 
     app = QApplication(sys.argv)
     app.setApplicationName("FaceCloak")
@@ -141,13 +181,16 @@ def main() -> int:
     window = MainWindow(
         mock=args.mock,
         no_vcam=args.no_vcam,
-        perturbation_path=args.perturbation,
+        perturbation_path=pert_path,
         camera_index=args.camera,
         width=args.width,
         height=args.height,
         target_fps=args.fps,
         strength=args.strength,
         scorer_throttle=args.scorer_throttle,
+        mode=args.mode,
+        anti_flicker=args.anti_flicker,
+        perturbation_source=pert_source,
     )
     window.show()
     return app.exec()

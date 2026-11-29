@@ -18,7 +18,7 @@ if str(ML_CORE_DIR) not in sys.path:
 
 from src.diff_jpeg import DiffJPEG  # noqa: E402
 from src.eot import EoTConfig, EoTPipeline  # noqa: E402
-from src.models import FaceNetWrapper  # noqa: E402
+from src.models import ArcFaceWrapper, EnsembleFaceEncoder, FaceNetWrapper  # noqa: E402
 from src.optimizer import (  # noqa: E402
     AdversarialOptimizer,
     OptimizationConfig,
@@ -167,6 +167,133 @@ class TestPGDOptimizerAndExports(unittest.TestCase):
             self.assertEqual(cloaked_bgr.shape, img_bgr.shape)
             self.assertEqual(cloaked_bgr.dtype, np.uint8)
             self.assertFalse(np.array_equal(cloaked_bgr, img_bgr))
+
+
+class TestPhase2EnsembleAndGenerator(unittest.TestCase):
+    def test_arcface_wrapper_resizes_112_normalizes_and_flows_gradients(self) -> None:
+        torch.manual_seed(0)
+        # Fallback mode when no weights exist on disk
+        arcface = ArcFaceWrapper(weights_path=None, device=torch.device("cpu"), allow_fallback=True)
+        self.assertTrue(arcface.using_fallback)
+
+        # Verify strict error if allow_fallback=False and weights missing
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(FileNotFoundError):
+                ArcFaceWrapper(
+                    weights_path=Path(tmpdir) / "missing.pth",
+                    device=torch.device("cpu"),
+                    allow_fallback=False,
+                )
+
+            # Verify loading a custom backbone/checkpoint from disk
+            custom_ckpt = Path(tmpdir) / "arcface_custom.pth"
+            torch.save(arcface.backbone, custom_ckpt)
+            loaded_af = ArcFaceWrapper(
+                weights_path=custom_ckpt,
+                device=torch.device("cpu"),
+                allow_fallback=False,
+            )
+            self.assertFalse(loaded_af.using_fallback)
+
+        # Verify differentiable 160x160 -> 112x112 preprocessing & gradient flow
+        x = torch.rand((2, 3, 160, 160), requires_grad=True)
+        emb = arcface.embed(x)
+        self.assertEqual(emb.shape, (2, 512))
+        norms = emb.norm(p=2, dim=1)
+        torch.testing.assert_close(norms, torch.ones(2), atol=1e-4, rtol=1e-4)
+
+        emb.sum().backward()
+        self.assertIsNotNone(x.grad)
+        self.assertGreater(float(x.grad.abs().sum().item()), 0.0)
+
+    def test_ensemble_facenet_plus_arcface_and_generator_mode(self) -> None:
+        torch.manual_seed(7)
+        facenet = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        arcface = ArcFaceWrapper(device=torch.device("cpu"), allow_fallback=True)
+        ensemble = EnsembleFaceEncoder([facenet, arcface], weights=[0.5, 0.5])
+
+        # Smooth synthetic face-like patterns avoid DiffJPEG white-noise variance.
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1.0, 1.0, 160),
+            torch.linspace(-1.0, 1.0, 160),
+            indexing="ij",
+        )
+        images = torch.stack(
+            [
+                torch.clamp(
+                    torch.stack(
+                        [
+                            0.5 + 0.35 * torch.sin((2.0 + 0.4 * k) * xx + yy),
+                            0.5 + 0.35 * torch.cos((1.8 + 0.3 * k) * yy - xx),
+                            0.4 + 0.30 * torch.exp(-((xx - 0.1 * k) ** 2 + yy**2) * 2.0),
+                        ],
+                        dim=0,
+                    ),
+                    0.0,
+                    1.0,
+                )
+                for k in range(4)
+            ],
+            dim=0,
+        )
+        eps = 16.0 / 255.0
+        dummy_lpips = lambda a, b: (a - b).abs().mean(dim=(1, 2, 3))
+
+        # 1) Joint FaceNet + ArcFace PGD ensemble optimization
+        cfg_ens = OptimizationConfig(
+            eps=eps,
+            steps=20,
+            batch_size=4,
+            lr=0.01,
+            perceptual_metric="ssim",
+            perceptual_weight=0.1,
+            use_diff_jpeg=True,
+            seed=7,
+            mode="pgd",
+        )
+        opt_ens = AdversarialOptimizer(
+            encoder=ensemble,
+            config=cfg_ens,
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            res = opt_ens.optimize(images, output_dir=out_dir, show_progress=False, eval_lpips=True)
+            self.assertLess(res.loss_history[-1], res.loss_history[0])
+            self.assertLess(res.cloaked_cosine_similarity, res.clean_cosine_similarity)
+            self.assertIsNotNone(res.model_metrics)
+            self.assertEqual(len(res.model_metrics), 2)
+            self.assertLessEqual(float(res.perturbation_tensor.abs().max().item()), eps + 1e-6)
+            loaded = np.load(out_dir / "perturbation.npy")
+            self.assertEqual(loaded.shape, (160, 160, 3))
+            self.assertEqual(loaded.dtype, np.float32)
+
+        # 2) Neural generator mode (--mode generator)
+        cfg_gen = OptimizationConfig(
+            eps=eps,
+            steps=10,
+            batch_size=4,
+            lr=0.005,
+            perceptual_metric="ssim",
+            perceptual_weight=0.1,
+            use_diff_jpeg=False,
+            seed=7,
+            mode="generator",
+        )
+        opt_gen = AdversarialOptimizer(
+            encoder=facenet,
+            config=cfg_gen,
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            res_gen = opt_gen.optimize(images, output_dir=out_dir, show_progress=False, eval_lpips=True)
+            self.assertLess(res_gen.loss_history[-1], res_gen.loss_history[0])
+            self.assertLessEqual(float(res_gen.perturbation_tensor.abs().max().item()), eps + 1e-6)
+            self.assertTrue((out_dir / "perturbation.npy").exists())
+            self.assertTrue((out_dir / "generator.pt").exists())
 
 
 if __name__ == "__main__":

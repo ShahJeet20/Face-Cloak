@@ -11,10 +11,12 @@ from __future__ import annotations
 import os
 import sys
 import math
+import time
 import types
 import threading
 import tempfile
 import unittest
+from unittest import mock
 
 # ---------------------------------------------------------------------------
 # Force offscreen rendering — must happen before ANY PySide6 import
@@ -40,6 +42,19 @@ def _get_app():
         from PySide6.QtWidgets import QApplication
         _app = QApplication.instance() or QApplication(sys.argv)
     return _app
+
+
+def _pump_events_until(predicate, timeout_s: float = 5.0) -> bool:
+    """Process Qt events on the main thread until ``predicate()`` becomes True."""
+    app = _get_app()
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.01)
+    app.processEvents()
+    return bool(predicate())
 
 
 # ===========================================================================
@@ -159,7 +174,7 @@ class TestMockWorkerFrames(unittest.TestCase):
         worker.frame_ready.connect(_capture)
         worker.start()
 
-        triggered = lock.wait(timeout=5.0)
+        triggered = _pump_events_until(lambda: len(received) >= 5, timeout_s=5.0)
         worker.stop()
 
         self.assertTrue(triggered, "Did not receive 5 frames within 5 seconds")
@@ -216,9 +231,10 @@ class TestScorerWorkerThrottle(unittest.TestCase):
         for _ in range(total_submissions):
             worker.submit_frame(frame, frame, True)
 
-        # Give the worker time to process
-        import time
-        time.sleep(0.5)
+        # Give the worker time to process and dispatch queued signals
+        _pump_events_until(lambda: len(scores) >= 1, timeout_s=2.0)
+        time.sleep(0.15)
+        _get_app().processEvents()
         worker.stop()
 
         # Expect floor(20 / 5) = 4 score emissions (may be fewer if queue drops)
@@ -239,8 +255,7 @@ class TestScorerWorkerThrottle(unittest.TestCase):
         for _ in range(3):
             worker.submit_frame(frame, frame, True)
 
-        import time
-        time.sleep(0.3)
+        _pump_events_until(lambda: len(scores) >= 1, timeout_s=2.0)
         worker.stop()
 
         self.assertGreater(len(scores), 0)
@@ -261,9 +276,9 @@ class TestScorerWorkerThrottle(unittest.TestCase):
         for _ in range(10):
             worker.submit_frame(frame, frame, True)
 
-        import time
-        time.sleep(0.5)
+        _pump_events_until(lambda: len(scores) >= 2, timeout_s=2.0)
         worker.stop()
+        self.assertGreater(len(scores), 0)
 
         for s in scores:
             self.assertGreaterEqual(s["cosine_similarity"], 0.0)
@@ -387,6 +402,223 @@ class TestVideoLabel(unittest.TestCase):
     def test_update_empty_array_shows_placeholder(self):
         self.label.update_frame(np.array([]))
         self.assertIn("No Signal", self.label.text())
+
+
+# ===========================================================================
+# TestMainWindowTabs & TestUploadCloakerTab (Phase 2)
+# ===========================================================================
+
+class TestMainWindowTabs(unittest.TestCase):
+    """MainWindow must wrap Live Video Cloak and Photo Upload Cloaker in QTabWidget."""
+
+    def test_two_tabs_present_in_mock_mode(self):
+        _get_app()
+        from ui.src.main_window import MainWindow
+
+        win = MainWindow(mock=True, no_vcam=True, width=160, height=120, target_fps=30.0)
+        try:
+            self.assertEqual(win._tabs.count(), 2)
+            self.assertIn("Live Video Cloak", win._tabs.tabText(0))
+            self.assertIn("Photo Upload Cloaker", win._tabs.tabText(1))
+
+            # Switch between tabs cleanly
+            win._tabs.setCurrentIndex(1)
+            self.assertEqual(win._tabs.currentIndex(), 1)
+            win._tabs.setCurrentIndex(0)
+            self.assertEqual(win._tabs.currentIndex(), 0)
+        finally:
+            win.close()
+            _get_app().processEvents()
+
+
+class TestUploadCloakerTab(unittest.TestCase):
+    """UploadCloakerTab loads, cloaks in a background QThread, updates badges, and saves."""
+
+    def setUp(self):
+        _get_app()
+
+    def test_mock_upload_cloak_and_save_flow(self):
+        import cv2
+        from ui.src.upload_tab import UploadCloakerTab
+
+        tab = UploadCloakerTab(mock=True)
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                in_path = os.path.join(tmpdir, "portrait.png")
+                save_path = os.path.join(tmpdir, "portrait_cloaked.png")
+
+                img = np.full((160, 160, 3), 128, dtype=np.uint8)
+                cv2.circle(img, (80, 80), 40, (90, 140, 200), -1)
+                self.assertTrue(cv2.imwrite(in_path, img))
+
+                # Load via browse dialog mock
+                with mock.patch(
+                    "ui.src.upload_tab.QFileDialog.getOpenFileName",
+                    return_value=(in_path, "Images (*.png *.jpg *.jpeg)"),
+                ):
+                    tab._on_browse_clicked()
+
+                self.assertTrue(tab._cloak_btn.isEnabled())
+                self.assertFalse(tab._save_btn.isEnabled())
+                self.assertFalse(tab._original_panel.video.pixmap().isNull())
+
+                # Set strength and run background QThread cloaking
+                tab._strength_slider.set_value(1.25)
+                tab.start_cloaking()
+                done = _pump_events_until(lambda: tab._save_btn.isEnabled(), timeout_s=5.0)
+                self.assertTrue(done, "UploadCloakWorker did not finish within 5 seconds")
+
+                self.assertIsNotNone(tab._cloaked_bgr)
+                self.assertFalse(tab._cloaked_panel.video.pixmap().isNull())
+                self.assertIn("PROTECTED", tab._after_sim_badge._status_label.text())
+                self.assertIn("MATCHED", tab._before_sim_badge._status_label.text())
+                self.assertIn("%", tab._protection_card._score_label.text())
+                self.assertNotEqual(tab._ssim_value_label.text(), "—")
+
+                # Save via QFileDialog.getSaveFileName mock
+                with mock.patch(
+                    "ui.src.upload_tab.QFileDialog.getSaveFileName",
+                    return_value=(save_path, "PNG Image (*.png)"),
+                ):
+                    tab._on_save_clicked()
+
+                self.assertTrue(os.path.isfile(save_path))
+                saved = cv2.imread(save_path)
+                self.assertIsNotNone(saved)
+                self.assertEqual(saved.shape, img.shape)
+                self.assertFalse(np.array_equal(saved, img))
+        finally:
+            tab.shutdown()
+
+    def test_non_mock_upload_tab_calls_evaluation_and_displays_real_scores(self):
+        import cv2
+        from ui.src.upload_tab import UploadCloakerTab
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_path = os.path.join(tmpdir, "face.png")
+            pert_path = os.path.join(tmpdir, "perturbation.npy")
+            img = np.full((160, 160, 3), 128, dtype=np.uint8)
+            cv2.imwrite(in_path, img)
+            np.save(pert_path, np.zeros((160, 160, 3), dtype=np.float32))
+
+            called = {}
+
+            def fake_cloak_uploaded(inp, outp, perturbation_path=None, strength=1.0):
+                called["perturbation_path"] = perturbation_path
+                called["strength"] = strength
+                cv2.imwrite(str(outp), np.clip(img.astype(np.int16) + 10, 0, 255).astype(np.uint8))
+                return {
+                    "output_path": str(outp),
+                    "cosine_similarity": 0.2345,
+                    "protection_score": 94.1,
+                    "ssim": 0.9812,
+                    "is_protected": True,
+                }
+
+            tab = UploadCloakerTab(mock=False, perturbation_path=pert_path)
+            try:
+                self.assertTrue(tab.load_photo(in_path))
+                tab._strength_slider.set_value(1.5)
+                with mock.patch("ui.src.upload_tab._try_import_upload_cloaker", return_value=fake_cloak_uploaded):
+                    tab.start_cloaking()
+                    done = _pump_events_until(lambda: tab._save_btn.isEnabled(), timeout_s=5.0)
+                self.assertTrue(done)
+                self.assertEqual(called.get("perturbation_path"), pert_path)
+                self.assertAlmostEqual(called.get("strength"), 1.5, places=2)
+                self.assertIn("0.234", tab._after_sim_badge._value_label.text())
+                self.assertIn("94%", tab._protection_card._score_label.text())
+                self.assertEqual(tab._ssim_value_label.text(), "0.9812")
+            finally:
+                tab.shutdown()
+
+
+class TestEndToEndIntegration(unittest.TestCase):
+    """Integration checks across ui, video_pipeline, evaluation, and ml_core."""
+
+    def test_perturbation_auto_discovery_priority_and_cli_defaults(self):
+        from ui.main import parse_args, resolve_perturbation_path
+
+        # CLI defaults: --mode mesh and --anti-flicker True
+        defaults = parse_args([])
+        self.assertEqual(defaults.mode, "mesh")
+        self.assertTrue(defaults.anti_flicker)
+
+        overridden = parse_args(["--mode", "bbox", "--no-anti-flicker", "--no-vcam"])
+        self.assertEqual(overridden.mode, "bbox")
+        self.assertFalse(overridden.anti_flicker)
+        self.assertTrue(overridden.no_vcam)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path_tmpdir = tmpdir
+            vp_dummy = os.path.join(root, "video_pipeline", "perturbation.npy")
+            ml_out = os.path.join(root, "ml_core", "output", "perturbation.npy")
+            ml_cloak = os.path.join(root, "ml_core", "output", "my_cloak", "perturbation.npy")
+            os.makedirs(os.path.dirname(vp_dummy), exist_ok=True)
+            os.makedirs(os.path.dirname(ml_out), exist_ok=True)
+            os.makedirs(os.path.dirname(ml_cloak), exist_ok=True)
+
+            np.save(vp_dummy, np.zeros((160, 160, 3), dtype=np.float32))
+            p0, _ = resolve_perturbation_path(None, root)
+            self.assertEqual(p0, vp_dummy)
+
+            np.save(ml_out, np.zeros((160, 160, 3), dtype=np.float32))
+            p1, _ = resolve_perturbation_path(None, root)
+            self.assertEqual(p1, ml_out)
+
+            np.save(ml_cloak, np.zeros((160, 160, 3), dtype=np.float32))
+            p2, _ = resolve_perturbation_path(None, root)
+            self.assertEqual(p2, ml_cloak)
+
+    def test_cross_module_imports_and_mesh_pipeline_contract(self):
+        import importlib.util
+
+        _get_app()
+        from video_pipeline.src.face_tracker import CANONICAL_MESH_UV, FaceTracker
+        from video_pipeline.src.pipeline import CloakPipeline
+        from ui.src.controls import ControlPanel
+
+        if importlib.util.find_spec("torch"):
+            from ml_core.src.models import ArcFaceWrapper, FaceNetWrapper
+            self.assertTrue(callable(ArcFaceWrapper))
+            self.assertTrue(callable(FaceNetWrapper))
+        else:
+            self.assertTrue(os.path.isfile(os.path.join(_REPO_ROOT, "ml_core", "src", "models.py")))
+
+        if importlib.util.find_spec("pandas") and importlib.util.find_spec("skimage"):
+            from evaluation.src.upload_cloaker import cloak_uploaded_photo
+            self.assertTrue(callable(cloak_uploaded_photo))
+        else:
+            self.assertTrue(os.path.isfile(os.path.join(_REPO_ROOT, "evaluation", "src", "upload_cloaker.py")))
+
+        ctrl = ControlPanel(initial_mode="mesh", initial_anti_flicker=True)
+        modes: list[str] = []
+        afs: list[bool] = []
+        ctrl.mode_changed.connect(modes.append)
+        ctrl.anti_flicker_changed.connect(afs.append)
+        ctrl.mode_combo.setCurrentIndex(1)  # BBox
+        ctrl.anti_flicker_cb.setChecked(False)
+        self.assertEqual(modes, ["bbox"])
+        self.assertEqual(afs, [False])
+
+        # Verify CloakPipeline accepts mode="mesh" and anti_flicker=True with perturbation.npy
+        pert_file = os.path.join(_REPO_ROOT, "video_pipeline", "perturbation.npy")
+        lms = np.array([60.0, 40.0], dtype=np.float32) + CANONICAL_MESH_UV * np.array([120.0, 140.0], dtype=np.float32)
+        tracker = FaceTracker(mode="mesh", detector_fn=lambda _f: (lms, 0.99))
+        pipe = CloakPipeline(
+            perturbation_path=pert_file,
+            width=320,
+            height=240,
+            no_vcam=True,
+            mode="mesh",
+            anti_flicker=True,
+            use_camera=False,
+            tracker=tracker,
+        )
+        frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+        with pipe:
+            res = pipe.process_frame(frame)
+        self.assertTrue(res.metrics.face_detected)
+        self.assertFalse(np.array_equal(res.cloaked_frame, frame))
 
 
 # ===========================================================================

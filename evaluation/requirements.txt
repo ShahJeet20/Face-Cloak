@@ -12,5 +12,5 @@ scikit-image>=0.22.0
 # insightface>=0.7.3
 # onnxruntime>=1.17.0
 #
-# Optional (Phase 2 Windows clipboard cloaker):
-# pywin32>=306
+# Phase 2 Windows clipboard cloaker:
+pywin32>=306; sys_platform == "win32"

@@ -16,15 +16,39 @@ VIDEO_PIPELINE_DIR = Path(__file__).resolve().parent.parent
 if str(VIDEO_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(VIDEO_PIPELINE_DIR))
 
+import time
+from types import SimpleNamespace
+from unittest import mock
+
 from scripts.make_dummy_perturbation import generate_dummy_perturbation  # noqa: E402
-from src.face_tracker import FaceTracker, clip_bbox  # noqa: E402
+from src.camera import ThreadedCamera  # noqa: E402
+from src.face_tracker import (  # noqa: E402
+    CANONICAL_MESH_INDICES,
+    CANONICAL_MESH_UV,
+    FaceTracker,
+    clip_bbox,
+)
 from src.perturbation import (  # noqa: E402
+    LiveGeneratorBackend,
     PerturbationApplier,
+    compute_adaptive_blend_weights,
     load_perturbation,
     normalize_perturbation_array,
 )
 from src.pipeline import CloakPipeline, FrameResult  # noqa: E402
 from src.virtual_cam import VirtualCameraOutput  # noqa: E402
+
+
+def _make_face_landmarks(
+    center_x: float = 160.0,
+    center_y: float = 120.0,
+    width: float = 120.0,
+    height: float = 140.0,
+) -> np.ndarray:
+    """Create canonical (36, 2) pixel landmarks scaled/translated into a frame."""
+    top_left = np.array([center_x - 0.5 * width, center_y - 0.5 * height], dtype=np.float32)
+    scale = np.array([width, height], dtype=np.float32)
+    return top_left + CANONICAL_MESH_UV * scale
 
 
 class TestFaceTracker(unittest.TestCase):
@@ -71,9 +95,91 @@ class TestFaceTracker(unittest.TestCase):
         self.assertIsNotNone(r5)
         self.assertEqual(r5.bbox, (200, 200, 80, 80))  # Snapped cleanly
 
-    def test_mesh_mode_raises_not_implemented_for_phase_1(self) -> None:
-        with self.assertRaises(NotImplementedError):
-            FaceTracker(mode="mesh")
+    def test_mesh_mode_landmarks_one_euro_smoothing_and_hold(self) -> None:
+        base_lms = _make_face_landmarks(160.0, 120.0, 120.0, 140.0)
+        shifted_lms = _make_face_landmarks(180.0, 120.0, 120.0, 140.0)
+        # Also test passing full 468-landmark layout on frame 1
+        full_468 = np.zeros((468, 2), dtype=np.float32)
+        for canon_i, mp_idx in enumerate(CANONICAL_MESH_INDICES):
+            full_468[mp_idx] = base_lms[canon_i]
+
+        outputs = [
+            (full_468, 0.99),
+            (shifted_lms, 0.98),
+            None,  # 1-frame drop -> should hold smoothed landmarks
+            None,  # 2nd drop -> exceeds hold_frames=1 -> reset
+        ]
+        idx = {"i": 0}
+
+        def fake_mesh_detector(_frame: np.ndarray):
+            out = outputs[idx["i"]]
+            idx["i"] += 1
+            return out
+
+        tracker = FaceTracker(
+            mode="mesh",
+            hold_frames=1,
+            bbox_padding=0.0,
+            detector_fn=fake_mesh_detector,
+        )
+        frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+        r1 = tracker.update(frame, timestamp=0.0)
+        self.assertIsNotNone(r1)
+        self.assertIsNotNone(r1.landmarks)
+        self.assertEqual(r1.landmarks.shape, (len(CANONICAL_MESH_INDICES), 2))
+        np.testing.assert_allclose(r1.landmarks, base_lms, atol=1e-4)
+
+        r2 = tracker.update(frame, timestamp=1.0 / 30.0)
+        self.assertIsNotNone(r2)
+        self.assertIsNotNone(r2.landmarks)
+        # Smoothed landmarks should advance toward shifted_lms without overshooting.
+        self.assertGreater(float(r2.landmarks[0, 0]), float(base_lms[0, 0]))
+        self.assertLess(float(r2.landmarks[0, 0]), float(shifted_lms[0, 0]))
+
+        r3 = tracker.update(frame, timestamp=2.0 / 30.0)
+        self.assertIsNotNone(r3)
+        np.testing.assert_allclose(r3.landmarks, r2.landmarks, atol=1e-5)
+
+        r4 = tracker.update(frame, timestamp=3.0 / 30.0)
+        self.assertIsNone(r4)
+
+    def test_mesh_mode_mediapipe_face_mesh_init_and_downscale(self) -> None:
+        fake_landmarks = [SimpleNamespace(x=0.5, y=0.5, z=0.0) for _ in range(468)]
+        for canon_i, mp_idx in enumerate(CANONICAL_MESH_INDICES):
+            fake_landmarks[mp_idx] = SimpleNamespace(
+                x=float(0.25 + 0.5 * CANONICAL_MESH_UV[canon_i, 0]),
+                y=float(0.2 + 0.6 * CANONICAL_MESH_UV[canon_i, 1]),
+                z=0.0,
+            )
+
+        fake_face_mesh_instance = mock.MagicMock()
+        fake_face_mesh_instance.process.return_value = SimpleNamespace(
+            multi_face_landmarks=[SimpleNamespace(landmark=fake_landmarks)]
+        )
+        fake_face_mesh_cls = mock.MagicMock(return_value=fake_face_mesh_instance)
+        fake_mp = SimpleNamespace(
+            solutions=SimpleNamespace(face_mesh=SimpleNamespace(FaceMesh=fake_face_mesh_cls))
+        )
+
+        with mock.patch.dict(sys.modules, {"mediapipe": fake_mp}):
+            with FaceTracker(mode="mesh", detect_max_width=320) as tracker:
+                frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                res = tracker.update(frame, timestamp=0.0)
+
+        fake_face_mesh_cls.assert_called_once()
+        call_kwargs = fake_face_mesh_cls.call_args.kwargs
+        self.assertEqual(call_kwargs["max_num_faces"], 1)
+        self.assertFalse(call_kwargs["refine_landmarks"])
+        # Input frame (640px) was downscaled to 320px before calling process()
+        processed_rgb = fake_face_mesh_instance.process.call_args[0][0]
+        self.assertEqual(processed_rgb.shape, (240, 320, 3))
+
+        self.assertIsNotNone(res)
+        self.assertIsNotNone(res.landmarks)
+        # Landmarks scaled back to full 640x480 resolution
+        self.assertAlmostEqual(float(res.landmarks[0, 0]), 0.5 * 640.0, delta=2.0)
+        fake_face_mesh_instance.close.assert_called_once()
 
 
 class TestPerturbation(unittest.TestCase):
@@ -148,6 +254,65 @@ class TestPerturbation(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
 
+    def test_mesh_warp_contour_feathering_and_anti_flicker(self) -> None:
+        pert_bgr = np.ones((160, 160, 3), dtype=np.float32)
+        lms = _make_face_landmarks(120.0, 120.0, 120.0, 140.0)
+        bbox = (60, 50, 120, 140)
+        frame = np.full((240, 240, 3), 100, dtype=np.uint8)
+
+        applier = PerturbationApplier(
+            perturbation_bgr=pert_bgr,
+            strength=1.0,
+            enabled=True,
+            base_epsilon=20.0,
+            feather_ratio=0.12,
+            anti_flicker=False,
+        )
+        cloaked, amp = applier.apply(frame, bbox, compute_amplified=True, landmarks=lms)
+        # Interior nose tip (center of face) receives full +20 perturbation -> 120
+        self.assertEqual(int(cloaked[120, 120, 0]), 120)
+        # ROI corners outside the face oval contour remain untouched (feathered smoothly to 0)
+        self.assertEqual(int(cloaked[51, 61, 0]), 100)
+        self.assertEqual(int(cloaked[188, 178, 0]), 100)
+        self.assertGreater(int(amp[120, 120, 0]), 128)
+
+        # Anti-flicker blends consecutive perturbation fields over overlapping ROI
+        pert_pos = np.ones((160, 160, 3), dtype=np.float32)
+        pert_neg = -np.ones((160, 160, 3), dtype=np.float32)
+        af_applier = PerturbationApplier(
+            perturbation_bgr=pert_pos,
+            strength=1.0,
+            enabled=True,
+            base_epsilon=20.0,
+            feather_ratio=0.0,
+            anti_flicker=True,
+            temporal_alpha=0.5,
+        )
+        # Frame 1: +20 inside face oval
+        c1, _ = af_applier.apply(frame, bbox, compute_amplified=False, landmarks=lms)
+        self.assertEqual(int(c1[120, 120, 0]), 120)
+        # set_perturbation clears stale temporal state so new perturbation applies immediately
+        af_applier.set_perturbation(pert_neg, input_color_space="BGR")
+        c_swap, _ = af_applier.apply(frame, bbox, compute_amplified=False, landmarks=lms)
+        self.assertEqual(int(c_swap[120, 120, 0]), 80)
+
+        # Temporal blend damps frame-to-frame perturbation flicker over overlapping ROI
+        af_applier2 = PerturbationApplier(
+            perturbation_bgr=pert_pos,
+            strength=1.0,
+            enabled=True,
+            base_epsilon=20.0,
+            feather_ratio=0.0,
+            anti_flicker=True,
+            temporal_alpha=0.5,
+        )
+        _ = af_applier2.apply(frame, bbox, compute_amplified=False, landmarks=lms)
+        af_applier2._perturbation_raw_bgr = pert_neg  # simulate frame-to-frame jitter
+        lms_shift = _make_face_landmarks(122.0, 120.0, 120.0, 140.0)
+        c2, _ = af_applier2.apply(frame, (62, 50, 120, 140), compute_amplified=False, landmarks=lms_shift)
+        # Temporal blend damps +20 -> -20 jump to 0 (pixel stays 100 instead of jumping to 80)
+        self.assertEqual(int(c2[120, 122, 0]), 100)
+
 
 class TestPipeline(unittest.TestCase):
     def test_process_frame_3panel_and_telemetry(self) -> None:
@@ -192,6 +357,255 @@ class TestPipeline(unittest.TestCase):
         res_headless = pipeline.process_frame(frame, compute_amplified=False)
         self.assertIsNone(res_headless.amplified_perturbation)
         self.assertEqual(res_headless.cloaked_frame.shape, frame.shape)
+
+    def test_pipeline_mesh_mode_with_anti_flicker_and_telemetry(self) -> None:
+        pert = generate_dummy_perturbation(size=160, seed=3)
+        lms = _make_face_landmarks(160.0, 120.0, 120.0, 140.0)
+        tracker = FaceTracker(
+            mode="mesh",
+            bbox_padding=0.0,
+            detector_fn=lambda _f: (lms, 0.99),
+        )
+        vcam = VirtualCameraOutput(width=320, height=240, fps=30, enabled=False)
+
+        pipeline = CloakPipeline(
+            perturbation_array=pert[:, :, ::-1],
+            width=320,
+            height=240,
+            fps=30,
+            no_vcam=True,
+            mode="mesh",
+            anti_flicker=True,
+            temporal_alpha=0.6,
+            use_camera=False,
+            tracker=tracker,
+            vcam=vcam,
+        )
+        self.assertTrue(pipeline.anti_flicker)
+
+        frame = np.full((240, 320, 3), 120, dtype=np.uint8)
+        with pipeline:
+            _ = pipeline.process_frame(frame)
+            res = pipeline.process_frame(frame)
+
+        self.assertEqual(set(res.keys()), {"raw_frame", "amplified_perturbation", "cloaked_frame", "metrics"})
+        self.assertTrue(res.metrics.face_detected)
+        self.assertIsNotNone(res.metrics.face_bbox)
+        self.assertGreater(res.metrics.fps, 0.0)
+        self.assertGreaterEqual(res.metrics.detect_ms, 0.0)
+        self.assertGreaterEqual(res.metrics.apply_ms, 0.0)
+        self.assertGreater(res.metrics.total_ms, 0.0)
+        # Inside face oval was cloaked while outer background stays untouched
+        self.assertFalse(np.array_equal(res.cloaked_frame, frame))
+        self.assertEqual(int(res.cloaked_frame[5, 5, 0]), 120)
+
+
+class TestPhase3MultiFaceAdaptiveThreadedGenerator(unittest.TestCase):
+    def test_multi_face_tracking_and_independent_anti_flicker(self) -> None:
+        lms_left = _make_face_landmarks(100.0, 120.0, 90.0, 110.0)
+        lms_right = _make_face_landmarks(300.0, 120.0, 90.0, 110.0)
+        lms_left_shifted = _make_face_landmarks(106.0, 120.0, 90.0, 110.0)
+
+        detections = [
+            [(lms_left, 0.98), (lms_right, 0.97)],
+            [(lms_right, 0.97), (lms_left_shifted, 0.99)],  # swapped order; ID matching must preserve IDs
+            [(lms_left_shifted, 0.98)],  # right face briefly drops -> held for hold_frames=1
+        ]
+        step = {"i": 0}
+
+        def fake_multi_mesh(_frame: np.ndarray):
+            out = detections[step["i"]]
+            step["i"] += 1
+            return out
+
+        tracker = FaceTracker(
+            mode="mesh",
+            max_faces=2,
+            hold_frames=1,
+            bbox_padding=0.0,
+            detector_fn=fake_multi_mesh,
+        )
+        frame = np.full((240, 400, 3), 100, dtype=np.uint8)
+
+        r1 = tracker.update_many(frame, timestamp=0.0)
+        r2 = tracker.update_many(frame, timestamp=1.0 / 30.0)
+        r3 = tracker.update_many(frame, timestamp=2.0 / 30.0)
+        self.assertEqual(len(r1), 2)
+        self.assertEqual(len(r2), 2)
+        self.assertEqual(len(r3), 2)
+
+        id_map_1 = {round(reg.bbox[0], -1): reg.track_id for reg in r1}
+        id_map_2 = {round(reg.bbox[0], -1): reg.track_id for reg in r2}
+        # Track IDs remain stable even when detector reverses order
+        self.assertEqual(set(id_map_1.values()), set(id_map_2.values()))
+        self.assertEqual(len(set(id_map_1.values())), 2)
+
+        # Independent per-face anti-flicker in PerturbationApplier.apply_many
+        pert_pos = np.ones((160, 160, 3), dtype=np.float32)
+        pert_neg = -np.ones((160, 160, 3), dtype=np.float32)
+        applier = PerturbationApplier(
+            perturbation_bgr=pert_pos,
+            strength=1.0,
+            base_epsilon=20.0,
+            feather_ratio=0.0,
+            anti_flicker=True,
+            temporal_alpha=0.5,
+        )
+        c1, _ = applier.apply_many(frame, r1, compute_amplified=False)
+        self.assertEqual(int(c1[120, 100, 0]), 120)
+        self.assertEqual(int(c1[120, 300, 0]), 120)
+        self.assertEqual(int(c1[10, 10, 0]), 100)
+
+        # Override only left face with -1.0; right face stays +1.0 independently
+        c2, _ = applier.apply_many(
+            frame,
+            r1,
+            compute_amplified=False,
+            per_face_perturbations=[pert_neg, None],
+        )
+        self.assertEqual(int(c2[120, 100, 0]), 100)  # 0.5*(-20) + 0.5*(+20) = 0 delta
+        self.assertEqual(int(c2[120, 300, 0]), 120)  # right face unaffected (+20)
+
+    def test_adaptive_blend_bounds_and_improves_ssim_on_smooth_highlights(self) -> None:
+        # Build synthetic face ROI with smooth bright forehead highlight + high-contrast eyes
+        roi = np.full((160, 160, 3), 235, dtype=np.uint8)  # bright smooth highlight
+        roi[90:120, 40:120] = 60  # dark textured band with sharp edges
+        roi[100:110, 50:110] = 180
+
+        weights = compute_adaptive_blend_weights(roi)
+        self.assertEqual(weights.shape, (160, 160, 1))
+        self.assertGreaterEqual(float(weights.min()), 0.14 - 1e-6)
+        self.assertLessEqual(float(weights.max()), 1.0 + 1e-6)
+        # Smooth bright highlight gets lower weight than high-contrast edge band
+        self.assertLess(float(weights[20, 80, 0]), float(weights[95, 80, 0]))
+
+        pert = generate_dummy_perturbation(size=160, seed=5)
+        frame = np.full((200, 200, 3), 235, dtype=np.uint8)
+        frame[20:180, 20:180] = roi
+        bbox = (20, 20, 160, 160)
+
+        uniform_app = PerturbationApplier(
+            perturbation_bgr=pert[:, :, ::-1],
+            strength=1.5,
+            base_epsilon=20.0,
+            adaptive_blend=False,
+        )
+        adaptive_app = PerturbationApplier(
+            perturbation_bgr=pert[:, :, ::-1],
+            strength=1.5,
+            base_epsilon=20.0,
+            adaptive_blend=True,
+        )
+        c_uni, _ = uniform_app.apply(frame, bbox, compute_amplified=False)
+        c_adp, _ = adaptive_app.apply(frame, bbox, compute_amplified=False)
+
+        self.assertEqual(c_adp.dtype, np.uint8)
+        self.assertGreaterEqual(int(c_adp.min()), 0)
+        self.assertLessEqual(int(c_adp.max()), 255)
+
+        # Compute global SSIM proxy (L1/MSE distortion on smooth bright highlight) -> adaptive preserves higher fidelity
+        err_uni = float(np.mean((c_uni.astype(np.float32) - frame.astype(np.float32)) ** 2))
+        err_adp = float(np.mean((c_adp.astype(np.float32) - frame.astype(np.float32)) ** 2))
+        self.assertLess(err_adp, err_uni)
+
+    def test_threaded_camera_start_read_stop_lifecycle(self) -> None:
+        class _FakeCapture:
+            def __init__(self) -> None:
+                self.n = 0
+                self.released = False
+
+            def read(self):
+                self.n += 1
+                frame = np.full((120, 160, 3), min(255, self.n), dtype=np.uint8)
+                time.sleep(0.002)
+                return True, frame
+
+            def release(self) -> None:
+                self.released = True
+
+        fake_cap = _FakeCapture()
+        cam = ThreadedCamera(capture=fake_cap, owns_capture=True)
+        cam.start()
+        self.assertTrue(cam.is_running)
+
+        ok, frame = cam.read(timeout=2.0)
+        self.assertTrue(ok)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.shape, (120, 160, 3))
+
+        time.sleep(0.03)
+        self.assertGreater(cam.frame_count, 1)
+
+        cam.release(timeout=2.0)
+        self.assertFalse(cam.is_running)
+        self.assertTrue(fake_cap.released)
+
+    def test_pipeline_phase3_multi_face_async_and_generator(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            LiveGeneratorBackend(Path("nonexistent_generator.onnx"))
+
+        lms_1 = _make_face_landmarks(90.0, 120.0, 80.0, 100.0)
+        lms_2 = _make_face_landmarks(230.0, 120.0, 80.0, 100.0)
+        tracker = FaceTracker(
+            mode="mesh",
+            max_faces=2,
+            bbox_padding=0.0,
+            detector_fn=lambda _f: [(lms_1, 0.99), (lms_2, 0.98)],
+        )
+
+        class _FakeGen:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_bgr(self, roi_bgr: np.ndarray) -> np.ndarray:
+                self.calls += 1
+                return np.ones((160, 160, 3), dtype=np.float32) * 0.5
+
+        class _FakeCamCap:
+            def __init__(self) -> None:
+                self.released = False
+
+            def read(self):
+                time.sleep(0.002)
+                return True, np.full((240, 320, 3), 100, dtype=np.uint8)
+
+            def release(self) -> None:
+                self.released = True
+
+        fake_cap = _FakeCamCap()
+        fake_gen = _FakeGen()
+        vcam = VirtualCameraOutput(width=320, height=240, fps=30, enabled=False)
+
+        pipeline = CloakPipeline(
+            width=320,
+            height=240,
+            fps=30,
+            no_vcam=True,
+            mode="mesh",
+            anti_flicker=True,
+            max_faces=2,
+            adaptive_blend=True,
+            async_capture=True,
+            generator_backend=fake_gen,
+            use_camera=True,
+            tracker=tracker,
+            vcam=vcam,
+            capture=fake_cap,
+        )
+
+        with pipeline:
+            self.assertIsNotNone(pipeline._threaded_cam)
+            self.assertTrue(pipeline._threaded_cam.is_running)
+            res = pipeline.process_frame(compute_amplified=True)
+
+        self.assertIsNone(pipeline._threaded_cam)
+        self.assertEqual(res.metrics.face_count, 2)
+        self.assertEqual(len(res.metrics.face_bboxes), 2)
+        self.assertEqual(fake_gen.calls, 2)
+        self.assertIn("faces=2", res.metrics.format_summary())
+        self.assertGreater(int(res.cloaked_frame[120, 90, 0]), 100)
+        self.assertGreater(int(res.cloaked_frame[120, 230, 0]), 100)
+        self.assertEqual(int(res.cloaked_frame[5, 5, 0]), 100)
 
 
 if __name__ == "__main__":
