@@ -1,0 +1,16 @@
+numpy>=1.26.0,<2.0.0
+Pillow>=10.2.0,<10.3.0
+torch>=2.2.0,<=2.3.0
+torchvision>=0.17.0,<=0.18.0
+facenet-pytorch==2.6.0
+opencv-python>=4.8.0,<4.12.0
+matplotlib>=3.8.0
+pandas>=2.1.0
+scikit-image>=0.22.0
+
+# Optional (ArcFace backend — skipped gracefully if not installed):
+# insightface>=0.7.3
+# onnxruntime>=1.17.0
+#
+# Optional (Phase 2 Windows clipboard cloaker):
+# pywin32>=306
