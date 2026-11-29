@@ -607,6 +607,200 @@ class TestPhase3MultiFaceAdaptiveThreadedGenerator(unittest.TestCase):
         self.assertGreater(int(res.cloaked_frame[120, 230, 0]), 100)
         self.assertEqual(int(res.cloaked_frame[5, 5, 0]), 100)
 
+    def test_auto_boost_scales_unseen_face_up_to_safe_cap_1_50(self):
+        from src.face_tracker import FaceRegion
+
+        pert = np.full((160, 160, 3), 0.5, dtype=np.float32)
+        applier = PerturbationApplier(
+            perturbation_bgr=pert,
+            strength=1.0,
+            base_epsilon=20.0,
+            feather_ratio=0.0,
+            auto_boost=True,
+            auto_boost_threshold=0.45,
+            auto_boost_max_strength=1.50,
+        )
+
+        # Enrolled face stays below 0.45 threshold -> remains at base strength 1.0
+        s0 = applier.update_face_similarity(track_id=0, similarity=0.20)
+        self.assertAlmostEqual(s0, 1.0, places=3)
+
+        # Unseen face starts at 0.70 (> 0.45) -> ramps smoothly up and caps at 1.50
+        for _ in range(5):
+            s1 = applier.update_face_similarity(track_id=1, similarity=0.70)
+        self.assertAlmostEqual(s1, 1.50, places=3)
+
+        frame = np.full((200, 300, 3), 100, dtype=np.uint8)
+        regions = [
+            FaceRegion(bbox=(20, 40, 80, 80), confidence=0.99, track_id=0),
+            FaceRegion(bbox=(180, 40, 80, 80), confidence=0.99, track_id=1),
+        ]
+        cloaked, _amp = applier.apply_many(frame, regions, compute_amplified=False)
+        # Enrolled face delta = 0.5 * 20 * 1.0 = +10 -> 110; unseen boosted face delta = +15 -> 115
+        self.assertEqual(int(cloaked[80, 60, 0]), 110)
+        self.assertEqual(int(cloaked[80, 220, 0]), 115)
+
+    def test_out_of_range_normalization_and_safe_visual_clamp(self) -> None:
+        from src.perturbation import normalize_perturbation_array
+
+        # [0, 255] unsigned array is re-centered & normalized into [-1.0, 1.0]
+        arr_u8 = np.full((32, 32, 3), 255.0, dtype=np.float32)
+        arr_u8[:, :, 0] = 0.0
+        norm_u8 = normalize_perturbation_array(arr_u8, input_color_space="RGB")
+        self.assertGreaterEqual(float(norm_u8.min()), -1.0)
+        self.assertLessEqual(float(norm_u8.max()), 1.0)
+
+        # Signed unscaled [-16, 16] array scales back cleanly into [-1.0, 1.0]
+        arr_16 = np.full((32, 32, 3), 16.0, dtype=np.float32)
+        norm_16 = normalize_perturbation_array(arr_16, input_color_space="BGR")
+        self.assertAlmostEqual(float(norm_16.max()), 1.0, places=5)
+
+        # Heavy colored streaks + adaptive_blend clamp base perturbation to [-eps, +eps] BEFORE strength scaling
+        streaks = np.zeros((160, 160, 3), dtype=np.float32)
+        streaks[:, ::4, 0] = 1.0
+        streaks[:, 2::4, 2] = -1.0
+        applier = PerturbationApplier(
+            perturbation_bgr=streaks,
+            strength=1.0,
+            adaptive_blend=True,
+        )
+        self.assertEqual(applier.base_epsilon, 6.0)
+        self.assertEqual(applier.max_pixel_delta, 8.0)
+        frame = np.full((200, 200, 3), 120, dtype=np.uint8)
+        c_10, _ = applier.apply(frame, (20, 20, 160, 160), compute_amplified=False)
+        max_diff_10 = int(np.max(np.abs(c_10.astype(np.int32) - frame.astype(np.int32))))
+        self.assertLessEqual(max_diff_10, 8)
+
+        # Base clamp happens before strength multiplication so 0.5 -> 1.0 -> 1.5 scales proportionally
+        plain_applier = PerturbationApplier(perturbation_bgr=np.ones((160, 160, 3), dtype=np.float32), strength=0.5, feather_ratio=0.0)
+        c_05, _ = plain_applier.apply(frame, (20, 20, 160, 160), compute_amplified=False)
+        plain_applier.strength = 1.0
+        c_10_p, _ = plain_applier.apply(frame, (20, 20, 160, 160), compute_amplified=False)
+        plain_applier.strength = 1.5
+        c_15_p, _ = plain_applier.apply(frame, (20, 20, 160, 160), compute_amplified=False)
+        self.assertEqual(int(c_05[100, 100, 0]) - 120, 3)
+        self.assertEqual(int(c_10_p[100, 100, 0]) - 120, 6)
+        self.assertEqual(int(c_15_p[100, 100, 0]) - 120, 9)
+
+    def test_generator_eps_unified_scaling_and_adaptive_energy_preservation(self) -> None:
+        lms = _make_face_landmarks(100.0, 100.0, 90.0, 110.0)
+        tracker = FaceTracker(
+            mode="mesh",
+            bbox_padding=0.0,
+            detector_fn=lambda _f: (lms, 0.99),
+        )
+
+        class _BoundedEpsGen:
+            eps = 16.0 / 255.0
+
+            def __init__(self) -> None:
+                self.batch_calls = 0
+
+            def generate_bgr(self, _roi: np.ndarray) -> np.ndarray:
+                # Bounded [-eps, +eps] in [0, 1] space (~16/255 * 0.5 = 8/255)
+                return np.ones((160, 160, 3), dtype=np.float32) * (0.5 * self.eps)
+
+            def generate_batch_bgr(self, rois):
+                self.batch_calls += 1
+                return [self.generate_bgr(r) for r in rois]
+
+        gen = _BoundedEpsGen()
+        vcam = VirtualCameraOutput(width=200, height=200, fps=30, enabled=False)
+        pipe = CloakPipeline(
+            width=200,
+            height=200,
+            fps=30,
+            no_vcam=True,
+            use_camera=False,
+            mode="mesh",
+            adaptive_blend=True,
+            strength=1.30,
+            generator_backend=gen,
+            tracker=tracker,
+            vcam=vcam,
+        )
+        frame = np.full((200, 200, 3), 120, dtype=np.uint8)
+        with pipe:
+            res = pipe.process_frame(frame, compute_amplified=False)
+        # Bounded 8.0/255 * strength(1.30) ~ 10 px delta (clean_face + strength * perturbation)
+        center_delta = int(res.cloaked_frame[100, 100, 0]) - 120
+        self.assertGreaterEqual(center_delta, 8)
+        self.assertLessEqual(center_delta, 12)
+
+        # Bounded perturbation.npy in [-eps, +eps] [0, 1] space applies clean + strength * pert without double-scaling
+        bounded_npy = np.full((160, 160, 3), 14.0 / 255.0, dtype=np.float32)
+        applier_b = PerturbationApplier(perturbation_bgr=bounded_npy, strength=1.0, feather_ratio=0.0)
+        cloaked_b, _ = applier_b.apply(frame, (20, 20, 160, 160), compute_amplified=False)
+        self.assertEqual(int(cloaked_b[100, 100, 0]) - 120, 14)
+
+        onnx_path = Path(__file__).resolve().parents[2] / "ml_core" / "output" / "p3_onnx_test" / "generator.onnx"
+        enroll_face = Path(__file__).resolve().parents[2] / "ml_core" / "data" / "enrollment" / "face_000.png"
+        if onnx_path.is_file() and enroll_face.is_file():
+            import cv2
+
+            face_img = cv2.imread(str(enroll_face))
+            if face_img is not None:
+                scene = np.full((240, 240, 3), 140, dtype=np.uint8)
+                scene[40:200, 40:200] = cv2.resize(face_img, (160, 160))
+                lms_real = _make_face_landmarks(120.0, 120.0, 140.0, 150.0)
+                t_real = FaceTracker(mode="mesh", bbox_padding=0.0, detector_fn=lambda _f: (lms_real, 0.99))
+                pipe_onnx = CloakPipeline(
+                    generator_path=onnx_path,
+                    width=240,
+                    height=240,
+                    fps=30,
+                    no_vcam=True,
+                    use_camera=False,
+                    mode="mesh",
+                    adaptive_blend=True,
+                    strength=1.0,
+                    tracker=t_real,
+                    vcam=VirtualCameraOutput(width=240, height=240, fps=30, enabled=False),
+                )
+                with pipe_onnx:
+                    res_onnx = pipe_onnx.process_frame(scene, compute_amplified=False)
+                max_diff = int(np.max(np.abs(res_onnx.cloaked_frame.astype(np.int32) - scene.astype(np.int32))))
+                self.assertGreaterEqual(max_diff, 8)
+                self.assertLessEqual(max_diff, 22)
+
+    def test_amplified_visualization_tracks_strength_and_overrides_reset(self) -> None:
+        pert = np.full((160, 160, 3), 12.0 / 255.0, dtype=np.float32)
+        pert[:80, :, :] = -12.0 / 255.0
+        applier = PerturbationApplier(
+            perturbation_bgr=pert,
+            strength=1.0,
+            enabled=True,
+            feather_ratio=0.0,
+            auto_boost=True,
+            auto_boost_threshold=0.45,
+        )
+        frame = np.full((200, 200, 3), 120, dtype=np.uint8)
+        bbox = (20, 20, 160, 160)
+
+        # Simulate prior auto-boost up to 1.50
+        applier.update_face_similarity(track_id=0, similarity=0.85)
+        self.assertGreater(applier.get_face_strength(0), 1.0)
+
+        # Moving strength down to 0.00 must reset auto-boost and yield flat 128 neutral gray
+        applier.strength = 0.0
+        c0, amp0 = applier.apply(frame, bbox, compute_amplified=True)
+        np.testing.assert_array_equal(c0, frame)
+        self.assertEqual(int(amp0.min()), 128)
+        self.assertEqual(int(amp0.max()), 128)
+
+        # Increasing strength toward 2.00 visibly intensifies 128 + diff * 10.0
+        applier.strength = 0.5
+        c_half, amp_half = applier.apply(frame, bbox, compute_amplified=True)
+        expected_half = np.clip(128.0 + (c_half.astype(np.float32) - frame.astype(np.float32)) * 10.0, 0, 255).astype(np.uint8)
+        np.testing.assert_array_equal(amp_half, expected_half)
+
+        applier.strength = 1.5
+        c_high, amp_high = applier.apply(frame, bbox, compute_amplified=True)
+        dev_half = float(np.abs(amp_half.astype(np.float32) - 128.0).mean())
+        dev_high = float(np.abs(amp_high.astype(np.float32) - 128.0).mean())
+        self.assertGreater(dev_high, dev_half)
+        self.assertFalse(np.array_equal(c_high, c_half))
+
 
 if __name__ == "__main__":
     unittest.main()

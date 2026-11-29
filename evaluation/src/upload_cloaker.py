@@ -129,28 +129,37 @@ def _detect_face_boxes_bgr(image_bgr: np.ndarray) -> Optional[np.ndarray]:
 def _load_perturbation_and_eps(
     perturbation_path: Optional[Path],
     eps_override: Optional[float],
-) -> Tuple[np.ndarray, float, str]:
-    """Load perturbation.npy (+ metadata.json eps) or synthesize a standalone fallback."""
+) -> Tuple[np.ndarray, float, str, bool]:
+    """Load perturbation.npy (+ metadata.json eps/scale_format) or synthesize a fallback."""
     if perturbation_path is None:
         pert_rgb = generate_synthetic_perturbation((160, 160))
         eps = float(eps_override) if eps_override is not None else DEFAULT_EPS
-        return pert_rgb, eps, "synthetic"
+        return pert_rgb, eps, "synthetic", False
 
     pert_rgb = np.load(perturbation_path, allow_pickle=False).astype(np.float32)
     if pert_rgb.ndim != 3 or pert_rgb.shape[2] != 3:
         raise ValueError(f"Expected perturbation shape (H, W, 3), got {pert_rgb.shape}.")
 
+    meta: Dict[str, Any] = {}
+    meta_path = perturbation_path.with_name("metadata.json")
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
     if eps_override is not None:
         eps = float(eps_override)
     else:
-        meta_path = perturbation_path.with_name("metadata.json")
-        if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            eps = float(meta.get("eps", DEFAULT_EPS))
-        else:
-            eps = DEFAULT_EPS
+        eps = float(meta.get("eps", DEFAULT_EPS))
 
-    return pert_rgb, eps, str(perturbation_path)
+    max_abs = float(np.max(np.abs(pert_rgb))) if pert_rgb.size > 0 else 0.0
+    fmt = str(meta.get("scale_format", "")).lower()
+    if fmt == "bounded_01":
+        is_bounded_01 = True
+    elif "normalized to [-1.0, 1.0]" in str(meta.get("scale_note", "")).lower():
+        is_bounded_01 = False
+    else:
+        is_bounded_01 = 0.0 < max_abs <= 0.25
+
+    return pert_rgb, eps, str(perturbation_path), is_bounded_01
 
 
 def _blend_perturbation_standalone(
@@ -159,9 +168,23 @@ def _blend_perturbation_standalone(
     eps: float,
     strength: float,
     detect_face: bool,
+    balanced_cap: bool = True,
+    is_bounded_01: bool = False,
 ) -> np.ndarray:
     """Standalone perturbation blender when Person 2's ml_core is unavailable."""
-    scale_255 = float(eps) * 255.0 * float(strength)
+    s = max(0.0, float(strength))
+    if is_bounded_01:
+        scale_255 = 255.0 * s
+        cap_255 = max(255.0, float(eps) * 255.0 * max(1.0, s))
+    elif balanced_cap:
+        base_255 = min(float(eps) * 255.0, 6.5)
+        curved_s = s if s <= 1.0 else (1.0 + 0.65 * (s - 1.0))
+        scale_255 = min(10.5, base_255 * curved_s)
+        cap_255 = 10.5
+    else:
+        scale_255 = float(eps) * 255.0 * s
+        cap_255 = 255.0
+
     if scale_255 <= 0.0:
         return image_bgr.copy()
 
@@ -172,8 +195,9 @@ def _blend_perturbation_standalone(
     boxes = _detect_face_boxes_bgr(out) if detect_face else None
     if boxes is None:
         if not detect_face or (frame_h == 160 and frame_w == 160):
-            resized = cv2.resize(pert_bgr, (frame_w, frame_h), interpolation=cv2.INTER_LINEAR)
-            blended = np.clip(out.astype(np.float32) + resized * scale_255, 0.0, 255.0)
+            resized = cv2.resize(pert_bgr, (frame_w, frame_h), interpolation=cv2.INTER_CUBIC)
+            delta = np.clip(resized * scale_255, -cap_255, cap_255)
+            blended = np.clip(out.astype(np.float32) + delta, 0.0, 255.0)
             return blended.astype(np.uint8)
         return out
 
@@ -186,9 +210,20 @@ def _blend_perturbation_standalone(
         h = y2 - y1
         if w <= 0 or h <= 0:
             continue
-        resized = cv2.resize(pert_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+        resized = cv2.resize(pert_bgr, (w, h), interpolation=cv2.INTER_CUBIC)
+        delta = np.clip(resized * scale_255, -cap_255, cap_255)
+        if w >= 16 and h >= 16:
+            fx = max(1, int(round(w * 0.06)))
+            fy = max(1, int(round(h * 0.06)))
+            wx = np.ones(w, dtype=np.float32)
+            wy = np.ones(h, dtype=np.float32)
+            rx = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fx, dtype=np.float32)))
+            ry = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fy, dtype=np.float32)))
+            wx[:fx], wx[-fx:] = rx, rx[::-1]
+            wy[:fy], wy[-fy:] = ry, ry[::-1]
+            delta *= (wy[:, None] * wx[None, :])[:, :, None]
         roi = out[y1:y2, x1:x2].astype(np.float32)
-        out[y1:y2, x1:x2] = np.clip(roi + resized * scale_255, 0.0, 255.0).astype(np.uint8)
+        out[y1:y2, x1:x2] = np.clip(roi + delta, 0.0, 255.0).astype(np.uint8)
 
     return out
 
@@ -207,6 +242,100 @@ def _resolve_perturbation_path(perturbation_path: Optional[Union[str, Path]]) ->
     return None
 
 
+def _apply_generator_cloak_bgr(
+    image_bgr: np.ndarray,
+    model_path: Path,
+    strength: float = 1.0,
+    eps: Optional[float] = None,
+    detect_face: bool = True,
+) -> np.ndarray:
+    """Run an exported neural generator (.onnx/.pt) per face cleanly in [0, 1] residual space."""
+    meta_path = model_path.with_name("metadata.json")
+    eff_eps = float(eps) if eps is not None else DEFAULT_EPS
+    if eps is None and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        eff_eps = float(meta.get("eps", DEFAULT_EPS))
+
+    s = max(0.0, float(strength))
+    if s <= 0.0:
+        return image_bgr.copy()
+
+    repo_root = EVAL_DIR.parent
+    if (repo_root / "video_pipeline").is_dir() and str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
+    session = None
+    backend = None
+    if model_path.suffix.lower() == ".onnx":
+        import onnxruntime as ort
+
+        key = f"onnx:{model_path.resolve()}"
+        if key not in _DETECTOR_CACHE:
+            _DETECTOR_CACHE[key] = ort.InferenceSession(
+                str(model_path), providers=["CPUExecutionProvider"]
+            )
+        session = _DETECTOR_CACHE[key]
+        input_name = session.get_inputs()[0].name
+    else:
+        from video_pipeline.src.perturbation import LiveGeneratorBackend
+
+        key = f"gen:{model_path.resolve()}"
+        if key not in _DETECTOR_CACHE:
+            _DETECTOR_CACHE[key] = LiveGeneratorBackend(model_path, eps=eff_eps)
+        backend = _DETECTOR_CACHE[key]
+
+    out = image_bgr.copy()
+    frame_h, frame_w = out.shape[:2]
+    boxes = _detect_face_boxes_bgr(out) if detect_face else None
+    if boxes is None:
+        if not detect_face or (frame_h == 160 and frame_w == 160):
+            boxes = np.array([[0.0, 0.0, float(frame_w), float(frame_h)]], dtype=np.float32)
+        else:
+            return out
+
+    for box in boxes:
+        x1 = max(0, int(round(box[0])))
+        y1 = max(0, int(round(box[1])))
+        x2 = min(frame_w, int(round(box[2])))
+        y2 = min(frame_h, int(round(box[3])))
+        w = x2 - x1
+        h = y2 - y1
+        if w <= 0 or h <= 0:
+            continue
+        roi_bgr = out[y1:y2, x1:x2]
+        if backend is not None:
+            pert_bgr = backend.generate_bgr(roi_bgr)
+        else:
+            resized_160 = cv2.resize(roi_bgr, (160, 160), interpolation=cv2.INTER_CUBIC)
+            rgb_01 = cv2.cvtColor(resized_160, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
+            nchw = np.transpose(rgb_01, (2, 0, 1))[None, ...].astype(np.float32)
+            raw_out = session.run(None, {input_name: nchw})[0]
+            pert_rgb = np.transpose(raw_out[0], (1, 2, 0)).astype(np.float32)
+            max_abs = float(np.max(np.abs(pert_rgb)))
+            if max_abs > 1.5:
+                pert_rgb = pert_rgb / 255.0
+            elif max_abs > max(0.25, eff_eps * 1.5):
+                pert_rgb = pert_rgb * eff_eps
+            pert_bgr = np.clip(pert_rgb[:, :, ::-1], -eff_eps, eff_eps).astype(np.float32)
+
+        # Residual is already bounded in [-eps, +eps] [0, 1] space: apply clean + strength * delta * 255.
+        delta = cv2.resize(pert_bgr, (w, h), interpolation=cv2.INTER_CUBIC) * (255.0 * s)
+        if w >= 16 and h >= 16:
+            fx = max(1, int(round(w * 0.06)))
+            fy = max(1, int(round(h * 0.06)))
+            wx = np.ones(w, dtype=np.float32)
+            wy = np.ones(h, dtype=np.float32)
+            rx = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fx, dtype=np.float32)))
+            ry = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fy, dtype=np.float32)))
+            wx[:fx], wx[-fx:] = rx, rx[::-1]
+            wy[:fy], wy[-fy:] = ry, ry[::-1]
+            delta *= (wy[:, None] * wx[None, :])[:, :, None]
+        roi = roi_bgr.astype(np.float32)
+        out[y1:y2, x1:x2] = np.clip(roi + delta, 0.0, 255.0).astype(np.uint8)
+
+    return out
+
+
 def apply_face_cloak_bgr(
     image_bgr: np.ndarray,
     perturbation_path: Optional[Union[str, Path]] = None,
@@ -222,6 +351,16 @@ def apply_face_cloak_bgr(
         raise ValueError("image_bgr must be a non-empty uint8 BGR image.")
 
     resolved_pert = _resolve_perturbation_path(perturbation_path)
+
+    if resolved_pert is not None and resolved_pert.suffix.lower() in (".onnx", ".pt"):
+        cloaked = _apply_generator_cloak_bgr(
+            image_bgr=image_bgr,
+            model_path=resolved_pert,
+            strength=strength,
+            eps=eps,
+            detect_face=detect_face,
+        )
+        return cloaked, False, str(resolved_pert)
 
     if resolved_pert is not None:
         repo_root = EVAL_DIR.parent
@@ -241,13 +380,17 @@ def apply_face_cloak_bgr(
         except ImportError:
             pass
 
-    pert_rgb, eff_eps, source = _load_perturbation_and_eps(resolved_pert, eps_override=eps)
+    pert_rgb, eff_eps, source, is_bounded_01 = _load_perturbation_and_eps(
+        resolved_pert, eps_override=eps
+    )
     cloaked = _blend_perturbation_standalone(
         image_bgr=image_bgr,
         pert_rgb=pert_rgb,
         eps=eff_eps,
         strength=strength,
         detect_face=detect_face,
+        balanced_cap=(eps is None),
+        is_bounded_01=is_bounded_01,
     )
     return cloaked, False, source
 

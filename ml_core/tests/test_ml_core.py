@@ -528,6 +528,135 @@ class TestPhase3Features(unittest.TestCase):
                     self.assertTrue(ver["parity_passed"])
                     self.assertGreaterEqual(ver["onnx_cpu_latency_ms"], 0.0)
 
+    def test_universal_multi_identity_optimization_and_cli_flag(self):
+        from main import build_parser
+        from src.enrollment import load_enrollment_images
+
+        parser = build_parser()
+        args = parser.parse_args(["optimize", "--universal", "--synthetic"])
+        self.assertTrue(args.universal)
+
+        # Distinct spatial/spectral identity patterns on CPU
+        gen = torch.Generator().manual_seed(7)
+        faces = []
+        for idx in range(4):
+            base = torch.rand((3, 160, 160), generator=gen)
+            if idx % 2 == 0:
+                base[0, :80, :] *= 0.2
+            else:
+                base[2, 80:, :] *= 0.2
+            faces.append(base)
+        images_01 = torch.stack(faces, dim=0)
+
+        # Also verify nested subfolder loading in load_enrollment_images
+        with tempfile.TemporaryDirectory() as tmp:
+            import cv2
+            p1 = Path(tmp) / "person_a" / "a.png"
+            p2 = Path(tmp) / "person_b" / "b.png"
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p2.parent.mkdir(parents=True, exist_ok=True)
+            img = np.full((160, 160, 3), 128, dtype=np.uint8)
+            cv2.imwrite(str(p1), img)
+            cv2.imwrite(str(p2), img)
+            loaded = load_enrollment_images(tmp, align=False)
+            self.assertEqual(tuple(loaded.shape), (2, 3, 160, 160))
+
+        enc = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        cfg = OptimizationConfig(
+            eps=16.0 / 255.0,
+            steps=16,
+            lr=0.05,
+            perceptual_metric="ssim",
+            perceptual_weight=0.05,
+            use_diff_jpeg=False,
+            universal_multi_identity=True,
+        )
+        identity_eot = EoTPipeline(
+            EoTConfig(
+                brightness_jitter=0.0,
+                contrast_jitter=0.0,
+                max_rotation_deg=0.0,
+                scale_range=(1.0, 1.0),
+                max_translate=0.0,
+                blur_prob=0.0,
+                max_noise_std=0.0,
+            )
+        )
+        simple_ssim = lambda a, b: 1.0 - (a - b).abs().mean()
+        opt = AdversarialOptimizer(
+            encoder=enc,
+            config=cfg,
+            eot=identity_eot,
+            ssim_fn=simple_ssim,
+            device=torch.device("cpu"),
+        )
+        res = opt.optimize(images_01, show_progress=False, eval_lpips=False)
+        self.assertIsNotNone(res.multi_identity_stats)
+        assert res.multi_identity_stats is not None
+        self.assertEqual(res.multi_identity_stats["num_faces"], 4)
+        self.assertLess(res.cloaked_cosine_similarity, res.clean_cosine_similarity)
+        self.assertLess(res.multi_identity_stats["max_cloaked_similarity"], 0.99)
+
+    def test_train_generator_cli_and_zero_centered_bounded_residual(self) -> None:
+        from main import build_parser
+
+        parser = build_parser()
+        args = parser.parse_args(
+            [
+                "--train-generator",
+                "--data-dir",
+                "data/enrollment",
+                "--epochs",
+                "5",
+                "--eps",
+                "0.06",
+                "--export-onnx",
+                "output/p3_onnx_real/generator.onnx",
+            ]
+        )
+        self.assertTrue(args.train_generator)
+        self.assertEqual(args.epochs, 5)
+        self.assertAlmostEqual(args.eps, 0.06, places=6)
+        self.assertEqual(args.export_onnx, "output/p3_onnx_real/generator.onnx")
+
+        eps = 0.06
+        gen = CloakGenerator(eps=eps).eval()
+        # Even on a heavily pink/biased input batch, spatial mean per RGB channel stays zero-centered.
+        biased = torch.zeros((2, 3, 160, 160))
+        biased[:, 0, :, :] = 0.9
+        biased[:, 2, :, :] = 0.8
+        with torch.no_grad():
+            out = gen(biased)
+        self.assertEqual(tuple(out.shape), (2, 3, 160, 160))
+        self.assertLessEqual(float(out.abs().max().item()), eps + 1e-6)
+        self.assertLess(float(out.mean(dim=(2, 3)).abs().max().item()), 0.01)
+
+        enc = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        simple_ssim = lambda a, b: 1.0 - (a - b).abs().mean()
+        cfg = OptimizationConfig(
+            eps=eps,
+            epochs=2,
+            batch_size=4,
+            lr=0.003,
+            perceptual_metric="ssim",
+            perceptual_weight=0.2,
+            tv_weight=0.1,
+            l2_weight=2.0,
+            use_diff_jpeg=False,
+            mode="generator",
+            export_onnx=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = AdversarialOptimizer(
+                encoder=enc,
+                config=cfg,
+                ssim_fn=simple_ssim,
+                device=torch.device("cpu"),
+            ).optimize(torch.rand((6, 3, 160, 160)), output_dir=Path(tmp), show_progress=False, eval_lpips=False)
+            self.assertEqual(len(res.loss_history), 2)
+            loaded_pert = np.load(Path(tmp) / "perturbation.npy")
+            self.assertLessEqual(float(np.max(np.abs(loaded_pert))), eps + 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

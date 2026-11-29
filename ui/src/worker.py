@@ -166,6 +166,7 @@ class PipelineWorker(QThread):
         max_faces: int = 1,
         adaptive_blend: bool = True,
         async_capture: bool = True,
+        auto_boost: Optional[bool] = None,
         generator_path: Optional[str] = None,
         parent=None,
     ):
@@ -184,10 +185,14 @@ class PipelineWorker(QThread):
         self._max_faces = max(1, min(4, int(max_faces)))
         self._adaptive_blend = bool(adaptive_blend)
         self._async_capture = bool(async_capture)
+        self._auto_boost = bool(auto_boost) if auto_boost is not None else True
         self._pending_mode: Optional[str] = None
         self._pending_max_faces: Optional[int] = None
         self._pending_async_capture: Optional[bool] = None
         self._pending_cloak_source: Optional[str] = None
+        self._pending_strength: Optional[float] = None
+        self._pending_auto_boost: Optional[bool] = None
+        self._pending_face_similarities: dict[int, float] = {}
 
         self._mutex = QMutex()
         self._enabled = True
@@ -211,11 +216,14 @@ class PipelineWorker(QThread):
                 pass
 
     def set_strength(self, strength: float) -> None:
+        val = float(strength)
         with QMutexLocker(self._mutex):
-            self._strength = strength
+            self._strength = val
+            self._pending_strength = val
+            self._pending_face_similarities.clear()
         if self._pipeline is not None:
             try:
-                self._pipeline.set_strength(strength)
+                self._pipeline.set_strength(val)
             except Exception:
                 pass
 
@@ -270,6 +278,27 @@ class PipelineWorker(QThread):
                 self._generator_path = None
             self._pending_cloak_source = path
 
+    def set_auto_boost(self, enabled: bool) -> None:
+        val = bool(enabled)
+        with QMutexLocker(self._mutex):
+            self._auto_boost = val
+            self._pending_auto_boost = val
+            if not val:
+                self._pending_face_similarities.clear()
+        if self._pipeline is not None:
+            try:
+                self._pipeline.set_auto_boost(val)
+            except Exception:
+                pass
+
+    def report_face_similarities(self, sims: dict[int, float]) -> None:
+        if not sims:
+            return
+        with QMutexLocker(self._mutex):
+            if self._auto_boost and self._strength > 0.0:
+                for tid, sim in sims.items():
+                    self._pending_face_similarities[int(tid)] = float(sim)
+
     def toggle_enabled(self) -> None:
         with QMutexLocker(self._mutex):
             self._enabled = not self._enabled
@@ -320,8 +349,9 @@ class PipelineWorker(QThread):
             raw = _generate_synthetic_frame(self._width, self._height, t)
 
             if enabled:
-                amp = _generate_perturbation_frame(self._width, self._height, strength)
                 cloaked = _generate_cloaked_frame(raw, strength)
+                diff = cloaked.astype(np.float32) - raw.astype(np.float32)
+                amp = np.clip(128.0 + diff * 10.0, 0.0, 255.0).astype(np.uint8)
             else:
                 amp = np.zeros_like(raw)
                 cloaked = raw.copy()
@@ -366,6 +396,7 @@ class PipelineWorker(QThread):
             max_faces = self._max_faces
             adaptive_blend = self._adaptive_blend
             async_capture = self._async_capture
+            auto_boost = self._auto_boost
             generator_path = self._generator_path
 
         pert_kwargs: dict = {}
@@ -391,6 +422,7 @@ class PipelineWorker(QThread):
                 max_faces=max_faces,
                 adaptive_blend=adaptive_blend,
                 async_capture=async_capture,
+                auto_boost=auto_boost,
                 **pert_kwargs,
             )
             self._pipeline.open()
@@ -410,6 +442,7 @@ class PipelineWorker(QThread):
                         max_faces=max_faces,
                         adaptive_blend=adaptive_blend,
                         async_capture=async_capture,
+                        auto_boost=auto_boost,
                         **pert_kwargs,
                     )
                     self._pipeline.open()
@@ -445,19 +478,45 @@ class PipelineWorker(QThread):
                     new_max_faces = self._pending_max_faces
                     new_async = self._pending_async_capture
                     new_source = self._pending_cloak_source
+                    new_strength = self._pending_strength
+                    new_auto_boost = self._pending_auto_boost
+                    cur_strength = self._strength
+                    cur_auto_boost = self._auto_boost
+                    pending_sims = dict(self._pending_face_similarities)
                     cur_mode = self._mode
                     cur_max_faces = self._max_faces
                     self._pending_mode = None
                     self._pending_max_faces = None
                     self._pending_async_capture = None
                     self._pending_cloak_source = None
+                    self._pending_strength = None
+                    self._pending_auto_boost = None
+                    self._pending_face_similarities.clear()
+
+                if new_auto_boost is not None and self._pipeline is not None:
+                    try:
+                        self._pipeline.set_auto_boost(new_auto_boost)
+                    except Exception:
+                        pass
+
+                if new_strength is not None and self._pipeline is not None:
+                    try:
+                        self._pipeline.set_strength(new_strength)
+                    except Exception:
+                        pass
+
+                if pending_sims and cur_auto_boost and cur_strength > 0.0 and self._pipeline is not None:
+                    for tid, sim in pending_sims.items():
+                        try:
+                            self._pipeline.update_face_similarity(tid, sim)
+                        except Exception:
+                            pass
 
                 if (new_mode is not None or new_max_faces is not None) and self._pipeline is not None:
                     try:
                         new_tracker = FaceTracker(mode=cur_mode, max_faces=cur_max_faces)
                         old_tracker = self._pipeline.tracker
                         self._pipeline.tracker = new_tracker
-                        self._pipeline.max_faces = cur_max_faces
                         old_tracker.close()
                     except Exception as exc:
                         print(f"[PipelineWorker] Failed to update tracker ({cur_mode}, {cur_max_faces}): {exc}")
@@ -467,9 +526,12 @@ class PipelineWorker(QThread):
                         from video_pipeline.src.pipeline import ThreadedCamera  # type: ignore
 
                         self._pipeline.async_capture = bool(new_async)
-                        if new_async and self._pipeline._cap is not None:
+                        if new_async and self._pipeline._capture is not None:
                             if self._pipeline._threaded_cam is None:
-                                self._pipeline._threaded_cam = ThreadedCamera(self._pipeline._cap).start()
+                                self._pipeline._threaded_cam = ThreadedCamera(
+                                    capture=self._pipeline._capture,
+                                    owns_capture=self._pipeline._owns_capture,
+                                ).start()
                         elif not new_async and self._pipeline._threaded_cam is not None:
                             self._pipeline._threaded_cam.stop()
                             self._pipeline._threaded_cam = None
@@ -481,11 +543,9 @@ class PipelineWorker(QThread):
                         if new_source.lower().endswith((".onnx", ".pt")):
                             from video_pipeline.src.pipeline import LiveGeneratorBackend  # type: ignore
 
-                            self._pipeline._generator = LiveGeneratorBackend(new_source)
-                            self._pipeline.generator_path = new_source
+                            self._pipeline.generator = LiveGeneratorBackend(new_source)
                         else:
-                            self._pipeline._generator = None
-                            self._pipeline.generator_path = None
+                            self._pipeline.generator = None
                             self._pipeline.update_perturbation(new_source)
                     except Exception as exc:
                         print(f"[PipelineWorker] Failed to switch cloak source '{new_source}': {exc}")
@@ -507,6 +567,9 @@ class PipelineWorker(QThread):
                         "face_count": getattr(
                             m, "face_count", 1 if getattr(m, "face_detected", False) else 0
                         ),
+                        "face_bboxes": getattr(m, "face_bboxes", ()),
+                        "face_track_ids": getattr(m, "face_track_ids", ()),
+                        "face_strengths": getattr(m, "face_strengths", ()),
                     }
 
                 self.frame_ready.emit(
@@ -570,14 +633,20 @@ class ScorerWorker(QThread):
     # Public API
     # ------------------------------------------------------------------
 
-    def submit_frame(self, raw: np.ndarray, cloaked: np.ndarray, cloak_enabled: bool) -> None:
+    def submit_frame(
+        self,
+        raw: np.ndarray,
+        cloaked: np.ndarray,
+        cloak_enabled: bool,
+        face_regions: Optional[list[tuple[int, tuple[int, int, int, int]]]] = None,
+    ) -> None:
         """Non-blocking submit. Drops frame if worker is busy."""
         self._frame_count += 1
         if self._frame_count % self._throttle != 0:
             return
         self._mock_cloak_enabled = cloak_enabled
         try:
-            self._queue.put_nowait((raw.copy(), cloaked.copy(), cloak_enabled))
+            self._queue.put_nowait((raw.copy(), cloaked.copy(), cloak_enabled, face_regions or []))
         except queue.Full:
             pass  # Drop frame — scorer is still computing
 
@@ -601,18 +670,22 @@ class ScorerWorker(QThread):
 
         while self._running:
             try:
-                raw, cloaked, cloak_enabled = self._queue.get(timeout=0.1)
+                raw, cloaked, cloak_enabled, face_regions = self._queue.get(timeout=0.1)
             except queue.Empty:
                 continue
 
             if self._mock or self._scorer is None:
-                result = self._mock_score(cloak_enabled)
+                result = self._mock_score(cloak_enabled, face_regions=face_regions)
             else:
-                result = self._real_score(raw, cloaked)
+                result = self._real_score(raw, cloaked, face_regions=face_regions)
 
             self.score_ready.emit(result)
 
-    def _mock_score(self, cloak_enabled: bool) -> dict:
+    def _mock_score(
+        self,
+        cloak_enabled: bool,
+        face_regions: Optional[list[tuple[int, tuple[int, int, int, int]]]] = None,
+    ) -> dict:
         """Simulate a realistic score trajectory."""
         self._mock_t += self._throttle / 30.0  # advance mock time
         if cloak_enabled:
@@ -628,6 +701,7 @@ class ScorerWorker(QThread):
 
         protection = max(0.0, min(100.0, (1.0 - decay) * 100.0))
         ssim_val = max(0.0, min(1.0, 1.0 - 0.15 * min(1.0, self._mock_t / 5.0))) if cloak_enabled else 1.0
+        per_face = {int(tid): round(decay, 4) for tid, _bbox in (face_regions or [])}
 
         return {
             "cosine_similarity": round(decay, 4),
@@ -635,14 +709,49 @@ class ScorerWorker(QThread):
             "is_protected": decay < 0.60,
             "inference_ms": round(12.0 + 2.0 * math.sin(self._mock_t), 1),
             "ssim": round(ssim_val, 4),
+            "per_face_similarities": per_face,
         }
 
-    def _real_score(self, raw: np.ndarray, cloaked: np.ndarray) -> dict:
-        """Run the real ProtectionScorer."""
+    def _real_score(
+        self,
+        raw: np.ndarray,
+        cloaked: np.ndarray,
+        face_regions: Optional[list[tuple[int, tuple[int, int, int, int]]]] = None,
+    ) -> dict:
+        """Run the real ProtectionScorer across tracked face ROIs when present."""
         try:
-            if not getattr(self, "_has_reference", False):
-                self._scorer.set_reference_frame(raw, face_bbox=None)
-                self._has_reference = True
+            if face_regions:
+                per_face_sims: dict[int, float] = {}
+                per_face_prots: list[float] = []
+                per_face_ssims: list[float] = []
+                total_ms = 0.0
+                for tid, bbox in face_regions:
+                    r = self._scorer.score(
+                        cloaked,
+                        clean_frame_bgr=raw,
+                        face_bbox=bbox,
+                        compute_ssim_score=True,
+                    )
+                    if getattr(r, "face_detected", True):
+                        per_face_sims[int(tid)] = float(r.cosine_similarity)
+                        per_face_prots.append(float(r.protection_score))
+                        if getattr(r, "ssim", None) is not None:
+                            per_face_ssims.append(float(r.ssim))
+                    total_ms += float(getattr(r, "inference_ms", 0.0))
+
+                if per_face_sims:
+                    # Report worst (highest) similarity so under-protected unseen faces stay visible
+                    worst_sim = max(per_face_sims.values())
+                    mean_prot = sum(per_face_prots) / len(per_face_prots)
+                    mean_ssim = sum(per_face_ssims) / len(per_face_ssims) if per_face_ssims else 1.0
+                    return {
+                        "cosine_similarity": worst_sim,
+                        "protection_score": mean_prot,
+                        "is_protected": bool(worst_sim < self._scorer.threshold),
+                        "inference_ms": total_ms,
+                        "ssim": mean_ssim,
+                        "per_face_similarities": per_face_sims,
+                    }
 
             result = self._scorer.score(
                 cloaked,
@@ -651,12 +760,14 @@ class ScorerWorker(QThread):
                 compute_ssim_score=True,
             )
             ssim_val = getattr(result, "ssim", None)
+            sim_val = float(result.cosine_similarity)
             return {
-                "cosine_similarity": float(result.cosine_similarity),
+                "cosine_similarity": sim_val,
                 "protection_score": float(result.protection_score),
                 "is_protected": bool(result.is_protected),
                 "inference_ms": float(result.inference_ms),
                 "ssim": float(ssim_val) if ssim_val is not None else 1.0,
+                "per_face_similarities": {0: sim_val},
             }
         except Exception as exc:
             print(f"[ScorerWorker] score() error: {exc}")
@@ -666,6 +777,7 @@ class ScorerWorker(QThread):
                 "is_protected": False,
                 "inference_ms": 0.0,
                 "ssim": 1.0,
+                "per_face_similarities": {},
             }
 
     def reset_mock_timer(self) -> None:

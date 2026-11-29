@@ -11,38 +11,55 @@ import torch
 import torch.nn as nn
 
 
+class _ConvGNBlock(nn.Module):
+    """3x3 Conv -> GroupNorm -> SiLU block safe for batch_size=1 and ONNX opset 17."""
+
+    def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
+        super().__init__()
+        groups = 4 if out_ch % 4 == 0 else 1
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1),
+            nn.GroupNorm(groups, out_ch),
+            nn.SiLU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
+
+
 class CloakGenerator(nn.Module):
-    """Lightweight neural perturbation generator outputting [-eps, eps] deltas for (B, 3, 160, 160)."""
+    """Multi-scale neural perturbation generator outputting zero-centered [-eps, eps] deltas."""
 
     def __init__(self, eps: float = 16.0 / 255.0, base_channels: int = 24) -> None:
         super().__init__()
         self.eps = float(eps)
-        c = int(base_channels)
-        self.enc1 = nn.Sequential(
-            nn.Conv2d(3, c, kernel_size=3, stride=1, padding=1),
-            nn.ReLU(inplace=True),
-        )
-        self.enc2 = nn.Sequential(
-            nn.Conv2d(c, c * 2, kernel_size=3, stride=2, padding=1),
-            nn.ReLU(inplace=True),
-        )
-        self.bottleneck = nn.Sequential(
-            nn.Conv2d(c * 2, c * 2, kernel_size=3, stride=1, padding=1),
-            nn.ReLU(inplace=True),
-        )
-        self.dec = nn.Sequential(
-            nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
-            nn.Conv2d(c * 2, c, kernel_size=3, stride=1, padding=1),
-            nn.ReLU(inplace=True),
-        )
+        c = max(8, int(base_channels))
+        c2 = c * 2
+
+        self.e1 = nn.Sequential(_ConvGNBlock(3, c, stride=1), _ConvGNBlock(c, c, stride=1))
+        self.e2 = nn.Sequential(_ConvGNBlock(c, c2, stride=2), _ConvGNBlock(c2, c2, stride=1))
+        self.e3 = nn.Sequential(_ConvGNBlock(c2, c2, stride=2), _ConvGNBlock(c2, c2, stride=1))
+
+        self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.d2 = _ConvGNBlock(c2 * 2, c2, stride=1)
+
+        self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+        self.d1 = _ConvGNBlock(c2 + c, c, stride=1)
+
         self.head = nn.Conv2d(c, 3, kernel_size=3, stride=1, padding=1)
+        nn.init.normal_(self.head.weight, std=0.02)
+        nn.init.zeros_(self.head.bias)
 
     def forward(self, images_01: torch.Tensor) -> torch.Tensor:
-        e1 = self.enc1(images_01)
-        e2 = self.enc2(e1)
-        b = self.bottleneck(e2)
-        d = self.dec(b) + e1
-        return self.eps * torch.tanh(self.head(d))
+        f1 = self.e1(images_01)
+        f2 = self.e2(f1)
+        f3 = self.e3(f2)
+        g2 = self.d2(torch.cat([self.up2(f3), f2], dim=1))
+        g1 = self.d1(torch.cat([self.up1(g2), f1], dim=1))
+        raw = self.head(g1)
+        # Zero-center each RGB channel spatially so the head cannot collapse into a flat color tint.
+        raw = raw - raw.mean(dim=(2, 3), keepdim=True)
+        return torch.tanh(raw) * self.eps
 
 
 def export_generator_onnx(

@@ -88,7 +88,9 @@ def _synthetic_cloak_bgr(
 ) -> tuple[np.ndarray, dict]:
     """Standalone mock/fallback cloaker using perturbation.npy (if present) or synthetic noise."""
     h, w = clean_bgr.shape[:2]
-    scale_255 = 16.0 * max(0.0, float(strength))
+    s = max(0.0, float(strength))
+    curved_s = s if s <= 1.0 else (1.0 + 0.65 * (s - 1.0))
+    scale_255 = min(10.5, 6.5 * curved_s)
 
     pert_bgr: Optional[np.ndarray] = None
     if perturbation_path and Path(perturbation_path).is_file():

@@ -27,7 +27,7 @@ PerturbationGenerator = CloakGenerator
 class OptimizationConfig:
     """Configuration for PGD / Adam-PGD / Generator adversarial optimization."""
 
-    eps: float = 16.0 / 255.0
+    eps: float = 14.0 / 255.0
     steps: int = 100
     batch_size: int = 8
     lr: float = 0.005
@@ -42,6 +42,11 @@ class OptimizationConfig:
     adaptive_ensemble: bool = False
     target_weight: float = 1.0
     export_onnx: bool = False
+    universal_multi_identity: Optional[bool] = None
+    sim_threshold: float = 0.60
+    epochs: Optional[int] = None
+    l2_weight: float = 0.0
+    onnx_output_path: Optional[Union[str, Path]] = None
 
 
 @dataclass(slots=True)
@@ -67,6 +72,7 @@ class OptimizationResult:
     target_clean_sim: Optional[float] = None
     target_cloaked_sim: Optional[float] = None
     onnx_telemetry: Optional[Dict[str, Any]] = None
+    multi_identity_stats: Optional[Dict[str, Any]] = None
 
     def to_metadata_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -80,7 +86,8 @@ class OptimizationResult:
             "runtime_sec": float(self.runtime_sec),
             "perturbation_shape": list(self.perturbation_npy.shape),
             "perturbation_dtype": str(self.perturbation_npy.dtype),
-            "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
+            "scale_format": "bounded_01",
+            "scale_note": "Bounded L_inf delta in [-eps, +eps] for [0, 1] RGB space.",
         }
         if self.model_metrics is not None:
             payload["model_metrics"] = self.model_metrics
@@ -90,6 +97,8 @@ class OptimizationResult:
             payload["target_cloaked_sim"] = float(self.target_cloaked_sim)
         if self.onnx_telemetry is not None:
             payload["onnx_telemetry"] = self.onnx_telemetry
+        if self.multi_identity_stats is not None:
+            payload["multi_identity_stats"] = self.multi_identity_stats
         return payload
 
 
@@ -214,33 +223,102 @@ class AdversarialOptimizer:
         cloaked_01: torch.Tensor,
         clean_01: torch.Tensor,
     ) -> torch.Tensor:
+        dc_tint = ((cloaked_01 - clean_01).mean(dim=(2, 3)) ** 2).mean()
         if self.config.perceptual_metric == "lpips":
             lpips_fn = self._get_lpips_fn()
-            return lpips_fn(2.0 * cloaked_01 - 1.0, 2.0 * clean_01 - 1.0).mean()
-        return 1.0 - self._ssim_fn(cloaked_01, clean_01)
+            lp = lpips_fn(2.0 * cloaked_01 - 1.0, 2.0 * clean_01 - 1.0).mean()
+            ssim_pen = 1.0 - self._ssim_fn(cloaked_01, clean_01)
+            return lp + 0.35 * ssim_pen + 0.25 * dc_tint
+        return (1.0 - self._ssim_fn(cloaked_01, clean_01)) + 0.25 * dc_tint
 
     @torch.no_grad()
-    def _prepare_targets(self, images: torch.Tensor) -> Union[torch.Tensor, List[torch.Tensor]]:
+    def _prepare_targets(
+        self,
+        images: torch.Tensor,
+        per_sample: Optional[bool] = None,
+    ) -> Tuple[Union[torch.Tensor, List[torch.Tensor]], bool]:
+        """Prepare either single centroid target or per-image identity targets.
+
+        When ``per_sample is None``, automatically switches to multi-identity
+        per-sample targets if ``mode == 'universal'`` or the input folder
+        contains distinct people (min clean pairwise similarity < 0.65).
+        """
         batch_size = max(1, self.config.batch_size)
         if isinstance(self.encoder, EnsembleFaceEncoder):
-            return [c.to(self.device) for c in self.encoder.compute_centroids(images, batch_size=batch_size)]
-        return self.encoder.compute_centroid(images, batch_size=batch_size).to(self.device)
+            sample_targets = [
+                t.to(self.device)
+                for t in self.encoder.compute_per_sample_embeddings(images, batch_size=batch_size)
+            ]
+            ref_embs = sample_targets[0]
+        else:
+            sample_targets = self.encoder.compute_per_sample_embeddings(
+                images, batch_size=batch_size
+            ).to(self.device)
+            ref_embs = sample_targets
+
+        use_multi = per_sample
+        if use_multi is None:
+            if self.config.mode == "universal":
+                use_multi = True
+            elif ref_embs.shape[0] >= 2:
+                pair_sim = torch.matmul(ref_embs, ref_embs.T)
+                use_multi = bool(float(pair_sim.min().item()) < 0.65)
+            else:
+                use_multi = False
+
+        if use_multi:
+            return sample_targets, True
+
+        if isinstance(self.encoder, EnsembleFaceEncoder):
+            assert isinstance(sample_targets, list)
+            centroids = [
+                torch.nn.functional.normalize(t.mean(dim=0, keepdim=True), p=2, dim=1)
+                for t in sample_targets
+            ]
+            return centroids, False
+
+        assert isinstance(sample_targets, torch.Tensor)
+        centroid = torch.nn.functional.normalize(
+            sample_targets.mean(dim=0, keepdim=True), p=2, dim=1
+        )
+        return centroid, False
+
+    @staticmethod
+    def _slice_targets(
+        targets: Union[torch.Tensor, List[torch.Tensor]],
+        idx: Optional[torch.Tensor],
+        multi_identity: bool,
+    ) -> Union[torch.Tensor, List[torch.Tensor]]:
+        if not multi_identity or idx is None:
+            return targets
+        if isinstance(targets, list):
+            return [t[idx] for t in targets]
+        return targets[idx]
 
     def _compute_similarity_loss(
         self,
         images_01: torch.Tensor,
         targets: Union[torch.Tensor, List[torch.Tensor]],
         adaptive: bool = False,
+        balance_identities: bool = False,
     ) -> torch.Tensor:
         if isinstance(self.encoder, EnsembleFaceEncoder):
             assert isinstance(targets, list)
             total, _ = self.encoder.weighted_cosine_similarity(
-                images_01, targets, adaptive=adaptive
+                images_01,
+                targets,
+                adaptive=adaptive,
+                balance_identities=balance_identities,
             )
             return total
         assert isinstance(targets, torch.Tensor)
         emb = self.encoder.embed(images_01)
-        return (emb * targets).sum(dim=1).mean()
+        per_face = (emb * targets).sum(dim=1)
+        if balance_identities and per_face.numel() > 1:
+            # Focus gradient pressure on under-protected faces while avoiding over-distortion.
+            hinge = torch.clamp(per_face + 0.05, min=0.0).mean()
+            return 0.55 * hinge + 0.25 * per_face.max() + 0.20 * per_face.mean()
+        return per_face.mean()
 
     @torch.no_grad()
     def _evaluate(
@@ -250,6 +328,7 @@ class AdversarialOptimizer:
         delta: torch.Tensor,
         eval_lpips: bool = True,
         decoy_targets: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None,
+        multi_identity: bool = False,
     ) -> Tuple[
         float,
         float,
@@ -259,6 +338,7 @@ class AdversarialOptimizer:
         Optional[Dict[str, Dict[str, float]]],
         Optional[float],
         Optional[float],
+        Optional[Dict[str, Any]],
     ]:
         """Measure clean vs. cloaked cosine similarity, robust similarity, SSIM, LPIPS, and target sims."""
         imgs = images_01.to(self.device)
@@ -267,6 +347,7 @@ class AdversarialOptimizer:
         robust_aug = self.eot(robust_input)
 
         model_metrics: Optional[Dict[str, Dict[str, float]]] = None
+        multi_stats: Optional[Dict[str, Any]] = None
         if isinstance(self.encoder, EnsembleFaceEncoder):
             assert isinstance(targets, list)
             clean_t, clean_per = self.encoder.weighted_cosine_similarity(imgs, targets)
@@ -283,11 +364,35 @@ class AdversarialOptimizer:
                 }
                 for name in clean_per
             }
+            if multi_identity:
+                primary_enc = self.encoder.encoders[0]
+                primary_tgt = targets[0]
+                per_face_cloak = (primary_enc.embed(cloaked) * primary_tgt).sum(dim=1)
+                per_face_robust = (primary_enc.embed(robust_aug) * primary_tgt).sum(dim=1)
         else:
             assert isinstance(targets, torch.Tensor)
-            clean_cos = float((self.encoder.embed(imgs) * targets).sum(dim=1).mean().item())
-            cloaked_cos = float((self.encoder.embed(cloaked) * targets).sum(dim=1).mean().item())
-            robust_cos = float((self.encoder.embed(robust_aug) * targets).sum(dim=1).mean().item())
+            per_face_clean = (self.encoder.embed(imgs) * targets).sum(dim=1)
+            per_face_cloak = (self.encoder.embed(cloaked) * targets).sum(dim=1)
+            per_face_robust = (self.encoder.embed(robust_aug) * targets).sum(dim=1)
+            clean_cos = float(per_face_clean.mean().item())
+            cloaked_cos = float(per_face_cloak.mean().item())
+            robust_cos = float(per_face_robust.mean().item())
+
+        if multi_identity:
+            thr = float(self.config.sim_threshold)
+            cloak_list = [float(v) for v in per_face_cloak.detach().cpu().tolist()]
+            robust_list = [float(v) for v in per_face_robust.detach().cpu().tolist()]
+            below_cnt = sum(1 for v in cloak_list if v < thr)
+            multi_stats = {
+                "num_faces": len(cloak_list),
+                "threshold": thr,
+                "mean_cloaked_similarity": float(sum(cloak_list) / max(1, len(cloak_list))),
+                "max_cloaked_similarity": float(max(cloak_list)),
+                "min_cloaked_similarity": float(min(cloak_list)),
+                "max_robust_similarity": float(max(robust_list)),
+                "faces_below_threshold": below_cnt,
+                "fraction_below_threshold": float(below_cnt / max(1, len(cloak_list))),
+            }
 
         target_clean_sim: Optional[float] = None
         target_cloaked_sim: Optional[float] = None
@@ -311,6 +416,7 @@ class AdversarialOptimizer:
             model_metrics,
             target_clean_sim,
             target_cloaked_sim,
+            multi_stats,
         )
 
     def optimize(
@@ -333,7 +439,9 @@ class AdversarialOptimizer:
 
         images = enrollment_images_01.to(self.device)
         n_images = images.shape[0]
-        targets = self._prepare_targets(images)
+        targets, is_multi_id = self._prepare_targets(
+            images, per_sample=cfg.universal_multi_identity
+        )
 
         decoy_targets: Optional[Union[torch.Tensor, List[torch.Tensor]]] = None
         if target_image_01 is not None:
@@ -342,7 +450,7 @@ class AdversarialOptimizer:
                 raise ValueError(
                     f"Expected target_image_01 of shape (1, 3, 160, 160), got {tuple(t_img.shape)}."
                 )
-            decoy_targets = self._prepare_targets(t_img.to(self.device))
+            decoy_targets, _ = self._prepare_targets(t_img.to(self.device), per_sample=False)
 
         use_generator = cfg.mode == "generator"
         generator: Optional[CloakGenerator] = None
@@ -350,7 +458,7 @@ class AdversarialOptimizer:
 
         if use_generator:
             generator = CloakGenerator(eps=cfg.eps).to(self.device)
-            adam = torch.optim.Adam(generator.parameters(), lr=cfg.lr)
+            adam = torch.optim.AdamW(generator.parameters(), lr=cfg.lr, weight_decay=1e-4)
             best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
         else:
             # Tiny symmetric initialization inside [-0.05*eps, 0.05*eps]
@@ -362,84 +470,194 @@ class AdversarialOptimizer:
         best_loss = float("inf")
         loss_history: List[float] = []
 
-        iterator = tqdm(range(cfg.steps), desc="Optimizing cloak", disable=not show_progress)
-        for _step in iterator:
-            if n_images <= cfg.batch_size:
-                batch = images
+        if use_generator and cfg.epochs is not None and cfg.epochs > 0:
+            assert generator is not None
+            n_val = max(1, min(6, n_images // 6)) if n_images >= 6 else n_images
+            perm_all = torch.randperm(n_images, device=self.device)
+            if n_images >= 6:
+                val_idx = perm_all[:n_val]
+                train_idx = perm_all[n_val:]
             else:
-                idx = torch.randint(0, n_images, (cfg.batch_size,), device=self.device)
-                batch = images[idx]
+                val_idx = perm_all
+                train_idx = perm_all
 
-            adam.zero_grad()
+            train_imgs = images[train_idx]
+            train_tgts = self._slice_targets(targets, train_idx, multi_identity=is_multi_id)
+            val_imgs = images[val_idx]
+            val_tgts = self._slice_targets(targets, val_idx, multi_identity=is_multi_id)
 
-            if use_generator:
-                assert generator is not None
-                active_delta = generator(batch)
-                cloaked = torch.clamp(batch + active_delta, 0.0, 1.0)
-            else:
-                assert delta is not None
-                active_delta = delta
-                cloaked = torch.clamp(batch + delta, 0.0, 1.0)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                adam, T_max=max(1, int(cfg.epochs)), eta_min=max(1e-5, cfg.lr * 0.1)
+            )
+            bs = max(1, min(cfg.batch_size, train_imgs.shape[0]))
+            for epoch in range(1, int(cfg.epochs) + 1):
+                generator.train()
+                ep_perm = torch.randperm(train_imgs.shape[0], device=self.device)
+                ep_losses: List[float] = []
+                for start in range(0, train_imgs.shape[0], bs):
+                    b_idx = ep_perm[start : start + bs]
+                    batch = train_imgs[b_idx]
+                    batch_targets = self._slice_targets(train_tgts, b_idx, multi_identity=is_multi_id)
 
-            cos_accum = torch.zeros((), device=self.device)
-            decoy_accum = torch.zeros((), device=self.device)
-            eot_n = max(1, cfg.eot_samples)
-            for _ in range(eot_n):
-                aug = self.eot(cloaked)
-                if self.diff_jpeg is not None:
-                    aug = self.diff_jpeg(aug)
-                cos_accum = cos_accum + self._compute_similarity_loss(
-                    aug, targets, adaptive=cfg.adaptive_ensemble
-                )
-                if decoy_targets is not None:
-                    decoy_accum = decoy_accum + self._compute_similarity_loss(
-                        aug, decoy_targets, adaptive=False
+                    adam.zero_grad()
+                    active_delta = generator(batch)
+                    cloaked = torch.clamp(batch + active_delta, 0.0, 1.0)
+
+                    cos_accum = torch.zeros((), device=self.device)
+                    decoy_accum = torch.zeros((), device=self.device)
+                    eot_n = max(1, cfg.eot_samples)
+                    for _ in range(eot_n):
+                        aug = self.eot(cloaked)
+                        if self.diff_jpeg is not None:
+                            aug = self.diff_jpeg(aug)
+                        cos_accum = cos_accum + self._compute_similarity_loss(
+                            aug,
+                            batch_targets,
+                            adaptive=cfg.adaptive_ensemble,
+                            balance_identities=is_multi_id,
+                        )
+                        if decoy_targets is not None:
+                            decoy_accum = decoy_accum + self._compute_similarity_loss(
+                                aug, decoy_targets, adaptive=False
+                            )
+
+                    cos_loss = cos_accum / float(eot_n)
+                    adv_loss = cos_loss - (
+                        cfg.target_weight * (decoy_accum / float(eot_n))
+                        if decoy_targets is not None
+                        else 0.0
                     )
+                    perc_loss = self._compute_perceptual_penalty(cloaked, batch)
+                    total_loss = adv_loss + cfg.perceptual_weight * perc_loss
+                    if cfg.tv_weight > 0.0:
+                        total_loss = total_loss + cfg.tv_weight * compute_total_variation_loss(
+                            active_delta, eps=cfg.eps
+                        )
+                    if cfg.l2_weight > 0.0:
+                        total_loss = total_loss + cfg.l2_weight * (active_delta ** 2).mean()
 
-            cos_loss = cos_accum / float(eot_n)
-            adv_loss = cos_loss
-            if decoy_targets is not None:
-                adv_loss = cos_loss - cfg.target_weight * (decoy_accum / float(eot_n))
+                    total_loss.backward()
+                    torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                    adam.step()
+                    ep_losses.append(float(total_loss.item()))
 
-            perc_loss = self._compute_perceptual_penalty(cloaked, batch)
-            total_loss = adv_loss + cfg.perceptual_weight * perc_loss
-            if cfg.tv_weight > 0.0:
-                total_loss = total_loss + cfg.tv_weight * compute_total_variation_loss(
-                    active_delta, eps=cfg.eps
-                )
+                scheduler.step()
+                generator.eval()
+                with torch.no_grad():
+                    val_res = generator(val_imgs)
+                    val_cloaked = torch.clamp(val_imgs + val_res, 0.0, 1.0)
+                    val_cos = float(
+                        self._compute_similarity_loss(
+                            val_cloaked, val_tgts, adaptive=False, balance_identities=False
+                        ).item()
+                    )
+                    val_ssim = float(self._ssim_fn(val_cloaked, val_imgs).item())
+                    mean_ep_loss = float(sum(ep_losses) / max(1, len(ep_losses)))
+                    loss_history.append(mean_ep_loss)
+                    val_score = val_cos + cfg.perceptual_weight * (1.0 - val_ssim)
+                    if val_score < best_loss:
+                        best_loss = val_score
+                        best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
+                if show_progress:
+                    print(
+                        f"Epoch {epoch:2d}/{int(cfg.epochs)} | loss={mean_ep_loss:.4f} | "
+                        f"val_cos={val_cos:.4f} | val_ssim={val_ssim:.4f}"
+                    )
+        else:
+            iterator = tqdm(range(cfg.steps), desc="Optimizing cloak", disable=not show_progress)
+            for _step in iterator:
+                if n_images <= cfg.batch_size:
+                    batch = images
+                    batch_idx: Optional[torch.Tensor] = None
+                else:
+                    batch_idx = torch.randint(0, n_images, (cfg.batch_size,), device=self.device)
+                    batch = images[batch_idx]
+                batch_targets = self._slice_targets(targets, batch_idx, multi_identity=is_multi_id)
 
-            total_loss.backward()
-            adam.step()
+                adam.zero_grad()
 
-            with torch.no_grad():
-                loss_val = float(total_loss.item())
-                loss_history.append(loss_val)
                 if use_generator:
                     assert generator is not None
-                    if loss_val < best_loss:
-                        best_loss = loss_val
-                        best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
+                    active_delta = generator(batch)
+                    cloaked = torch.clamp(batch + active_delta, 0.0, 1.0)
                 else:
                     assert delta is not None
-                    delta.clamp_(-cfg.eps, cfg.eps)
-                    if loss_val < best_loss:
-                        best_loss = loss_val
-                        best_delta = delta.detach().clone()
+                    active_delta = delta
+                    cloaked = torch.clamp(batch + delta, 0.0, 1.0)
 
-            if show_progress:
-                iterator.set_postfix(
-                    cos=f"{cos_loss.item():.3f}",
-                    perc=f"{perc_loss.item():.3f}",
-                    loss=f"{loss_val:.3f}",
-                )
+                cos_accum = torch.zeros((), device=self.device)
+                decoy_accum = torch.zeros((), device=self.device)
+                eot_n = max(1, cfg.eot_samples)
+                for _ in range(eot_n):
+                    aug = self.eot(cloaked)
+                    if self.diff_jpeg is not None:
+                        aug = self.diff_jpeg(aug)
+                    cos_accum = cos_accum + self._compute_similarity_loss(
+                        aug,
+                        batch_targets,
+                        adaptive=cfg.adaptive_ensemble,
+                        balance_identities=is_multi_id,
+                    )
+                    if decoy_targets is not None:
+                        decoy_accum = decoy_accum + self._compute_similarity_loss(
+                            aug, decoy_targets, adaptive=False
+                        )
+
+                cos_loss = cos_accum / float(eot_n)
+                adv_loss = cos_loss
+                if decoy_targets is not None:
+                    adv_loss = cos_loss - cfg.target_weight * (decoy_accum / float(eot_n))
+
+                perc_loss = self._compute_perceptual_penalty(cloaked, batch)
+                total_loss = adv_loss + cfg.perceptual_weight * perc_loss
+                if cfg.tv_weight > 0.0:
+                    total_loss = total_loss + cfg.tv_weight * compute_total_variation_loss(
+                        active_delta, eps=cfg.eps
+                    )
+                if cfg.l2_weight > 0.0:
+                    total_loss = total_loss + cfg.l2_weight * (active_delta ** 2).mean()
+
+                total_loss.backward()
+                if use_generator:
+                    assert generator is not None
+                    torch.nn.utils.clip_grad_norm_(generator.parameters(), 1.0)
+                adam.step()
+
+                with torch.no_grad():
+                    loss_val = float(total_loss.item())
+                    loss_history.append(loss_val)
+                    if use_generator:
+                        assert generator is not None
+                        if loss_val < best_loss:
+                            best_loss = loss_val
+                            best_state = {k: v.detach().clone() for k, v in generator.state_dict().items()}
+                    else:
+                        assert delta is not None
+                        delta.clamp_(-cfg.eps, cfg.eps)
+                        # Keep PGD delta roughly zero-centered per channel to avoid tinting.
+                        delta.sub_(0.5 * delta.mean(dim=(2, 3), keepdim=True))
+                        delta.clamp_(-cfg.eps, cfg.eps)
+                        if loss_val < best_loss:
+                            best_loss = loss_val
+                            best_delta = delta.detach().clone()
+
+                if show_progress:
+                    iterator.set_postfix(
+                        cos=f"{cos_loss.item():.3f}",
+                        perc=f"{perc_loss.item():.3f}",
+                        loss=f"{loss_val:.3f}",
+                    )
 
         if use_generator:
             assert generator is not None
             generator.load_state_dict(best_state)
             generator.eval()
             with torch.no_grad():
-                gen_deltas = generator(images)
+                gen_deltas = generator(images).clamp(-cfg.eps, cfg.eps)
                 best_delta = gen_deltas.mean(dim=0, keepdim=True).clamp(-cfg.eps, cfg.eps)
+                eval_delta = gen_deltas
+        else:
+            eval_delta = best_delta
 
         (
             clean_cos,
@@ -450,15 +668,25 @@ class AdversarialOptimizer:
             model_metrics,
             target_clean_sim,
             target_cloaked_sim,
+            multi_stats,
         ) = self._evaluate(
-            images, targets, best_delta, eval_lpips=eval_lpips, decoy_targets=decoy_targets
+            images,
+            targets,
+            eval_delta,
+            eval_lpips=eval_lpips,
+            decoy_targets=decoy_targets,
+            multi_identity=is_multi_id,
         )
         runtime_sec = time.perf_counter() - t_start
 
-        # Normalize delta from [-eps, eps] to [-1.0, 1.0] float32 (160, 160, 3) RGB for Person 1.
+        # Save bounded L_inf delta directly in [-eps, +eps] ([0, 1] RGB space) for zero-rescaling blending.
         pert_rgb = (
-            (best_delta[0].detach().cpu().permute(1, 2, 0).numpy() / cfg.eps)
-            .clip(-1.0, 1.0)
+            best_delta[0]
+            .detach()
+            .cpu()
+            .permute(1, 2, 0)
+            .numpy()
+            .clip(-cfg.eps, cfg.eps)
             .astype(np.float32)
         )
 
@@ -476,6 +704,7 @@ class AdversarialOptimizer:
             model_metrics=model_metrics,
             target_clean_sim=target_clean_sim,
             target_cloaked_sim=target_cloaked_sim,
+            multi_identity_stats=multi_stats,
         )
 
         if output_dir is not None:
@@ -496,7 +725,11 @@ class AdversarialOptimizer:
                 result.generator_path = gen_path
 
                 if cfg.export_onnx:
-                    onnx_path = out_dir / "generator.onnx"
+                    onnx_path = (
+                        Path(cfg.onnx_output_path)
+                        if cfg.onnx_output_path is not None
+                        else (out_dir / "generator.onnx")
+                    )
                     export_generator_onnx(generator, onnx_path, opset_version=17)
                     result.onnx_path = onnx_path
                     result.onnx_telemetry = verify_generator_onnx(generator, onnx_path)
@@ -504,9 +737,14 @@ class AdversarialOptimizer:
             meta_path = out_dir / "metadata.json"
             meta_payload = result.to_metadata_dict()
             meta_payload["config"] = asdict(cfg)
+            if meta_payload["config"].get("onnx_output_path") is not None:
+                meta_payload["config"]["onnx_output_path"] = str(meta_payload["config"]["onnx_output_path"])
             meta_payload["encoder"] = self.encoder.name
-            meta_path.write_text(json.dumps(meta_payload, indent=2), encoding="utf-8")
+            meta_json = json.dumps(meta_payload, indent=2)
+            meta_path.write_text(meta_json, encoding="utf-8")
             result.metadata_path = meta_path
+            if result.onnx_path is not None and result.onnx_path.parent.resolve() != out_dir.resolve():
+                (result.onnx_path.parent / "metadata.json").write_text(meta_json, encoding="utf-8")
 
         return result
 
@@ -552,15 +790,38 @@ def cloak_image(
     if pert_rgb.ndim != 3 or pert_rgb.shape[2] != 3:
         raise ValueError(f"Expected perturbation shape (H, W, 3), got {pert_rgb.shape}.")
 
+    eps_explicit = eps is not None
+    meta: Dict[str, Any] = {}
+    meta_path = pert_path.with_name("metadata.json")
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if eps is None:
-        meta_path = pert_path.with_name("metadata.json")
-        if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            eps = float(meta.get("eps", 16.0 / 255.0))
-        else:
-            eps = 16.0 / 255.0
+        eps = float(meta.get("eps", 14.0 / 255.0))
 
-    scale_255 = float(eps) * 255.0 * float(strength)
+    max_abs_pert = float(np.max(np.abs(pert_rgb))) if pert_rgb.size > 0 else 0.0
+    scale_format = str(meta.get("scale_format", "")).lower()
+    if scale_format == "bounded_01":
+        is_bounded_01 = True
+    elif "normalized to [-1.0, 1.0]" in str(meta.get("scale_note", "")).lower():
+        is_bounded_01 = False
+    else:
+        is_bounded_01 = 0.0 < max_abs_pert <= 0.25
+
+    s = max(0.0, float(strength))
+    if is_bounded_01:
+        # Bounded [-eps, +eps] in [0, 1] space: apply clean_face + strength * perturbation cleanly.
+        scale_255 = 255.0 * s
+        max_clip = max(255.0, float(eps) * 255.0 * max(1.0, s))
+    elif eps_explicit:
+        scale_255 = float(eps) * 255.0 * s
+        max_clip = 255.0
+    else:
+        # Legacy [-1.0, 1.0] normalized file: keep calibrated operating point.
+        base_255 = min(float(eps) * 255.0, 6.5)
+        curved_s = s if s <= 1.0 else (1.0 + 0.65 * (s - 1.0))
+        scale_255 = min(10.5, base_255 * curved_s)
+        max_clip = 10.5
+
     if scale_255 <= 0.0:
         return image_bgr.copy()
 
@@ -573,8 +834,9 @@ def cloak_image(
     if boxes is None:
         # Either detect_face=False or input is already a close-up/160x160 crop.
         if not detect_face or (frame_h == 160 and frame_w == 160):
-            resized = cv2.resize(pert_bgr, (frame_w, frame_h), interpolation=cv2.INTER_LINEAR)
-            blended = np.clip(out.astype(np.float32) + resized * scale_255, 0.0, 255.0)
+            resized = cv2.resize(pert_bgr, (frame_w, frame_h), interpolation=cv2.INTER_CUBIC)
+            delta = np.clip(resized * scale_255, -max_clip, max_clip)
+            blended = np.clip(out.astype(np.float32) + delta, 0.0, 255.0)
             return blended.astype(np.uint8)
         return out
 
@@ -587,8 +849,19 @@ def cloak_image(
         h = y2 - y1
         if w <= 0 or h <= 0:
             continue
-        resized = cv2.resize(pert_bgr, (w, h), interpolation=cv2.INTER_LINEAR)
+        resized = cv2.resize(pert_bgr, (w, h), interpolation=cv2.INTER_CUBIC)
+        delta = np.clip(resized * scale_255, -max_clip, max_clip)
+        if w >= 16 and h >= 16:
+            fx = max(1, int(round(w * 0.06)))
+            fy = max(1, int(round(h * 0.06)))
+            wx = np.ones(w, dtype=np.float32)
+            wy = np.ones(h, dtype=np.float32)
+            rx = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fx, dtype=np.float32)))
+            ry = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, fy, dtype=np.float32)))
+            wx[:fx], wx[-fx:] = rx, rx[::-1]
+            wy[:fy], wy[-fy:] = ry, ry[::-1]
+            delta *= (wy[:, None] * wx[None, :])[:, :, None]
         roi = out[y1:y2, x1:x2].astype(np.float32)
-        out[y1:y2, x1:x2] = np.clip(roi + resized * scale_255, 0.0, 255.0).astype(np.uint8)
+        out[y1:y2, x1:x2] = np.clip(roi + delta, 0.0, 255.0).astype(np.uint8)
 
     return out

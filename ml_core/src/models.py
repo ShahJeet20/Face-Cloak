@@ -54,6 +54,23 @@ class FaceEncoder(ABC, nn.Module):
         mean_emb = all_emb.mean(dim=0, keepdim=True)
         return F.normalize(mean_emb, p=2, dim=1)
 
+    @torch.no_grad()
+    def compute_per_sample_embeddings(
+        self,
+        images_01: torch.Tensor,
+        batch_size: int = 16,
+    ) -> torch.Tensor:
+        """Compute clean L2-normalized (N, D) identity embeddings for each input image."""
+        if images_01.ndim != 4 or images_01.shape[0] == 0:
+            raise ValueError(f"Expected non-empty (N, 3, H, W) batch, got {tuple(images_01.shape)}.")
+
+        embeddings = []
+        model_device = next(self.parameters()).device
+        for start in range(0, images_01.shape[0], batch_size):
+            batch = images_01[start : start + batch_size].to(model_device)
+            embeddings.append(self.embed(batch))
+        return torch.cat(embeddings, dim=0)
+
 
 class FaceNetWrapper(FaceEncoder):
     """Frozen InceptionResnetV1 (VGGFace2) wrapper producing 512-D unit embeddings."""
@@ -375,6 +392,14 @@ class EnsembleFaceEncoder(FaceEncoder):
     ) -> List[torch.Tensor]:
         return [enc.compute_centroid(images_01, batch_size=batch_size) for enc in self.encoders]
 
+    @torch.no_grad()
+    def compute_per_sample_embeddings(
+        self,
+        images_01: torch.Tensor,
+        batch_size: int = 16,
+    ) -> List[torch.Tensor]:
+        return [enc.compute_per_sample_embeddings(images_01, batch_size=batch_size) for enc in self.encoders]
+
     def embed(self, images_01: torch.Tensor) -> torch.Tensor:
         """Return weighted concatenated unit embedding across all ensemble models."""
         parts = [
@@ -389,17 +414,25 @@ class EnsembleFaceEncoder(FaceEncoder):
         centroids: Sequence[torch.Tensor],
         adaptive: bool = False,
         temperature: float = 3.0,
+        balance_identities: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Compute weighted mean cosine similarity and per-model cosine similarities.
 
         When ``adaptive=True``, dynamically concentrates gradient weight onto whichever
-        model currently has higher cosine similarity (harder to fool).
+        model currently has higher cosine similarity (harder to fool). When
+        ``balance_identities=True``, puts smooth extra pressure on faces with higher
+        residual similarity so all identities are pushed below threshold together.
         """
         per_model: Dict[str, torch.Tensor] = {}
         sims: List[torch.Tensor] = []
         for enc, centroid in zip(self.encoders, centroids):
             emb = enc.embed(images_01)
-            cos = (emb * centroid.to(emb.device)).sum(dim=1).mean()
+            per_face = (emb * centroid.to(emb.device)).sum(dim=1)
+            if balance_identities and per_face.numel() > 1:
+                id_weights = torch.softmax(per_face.detach() * 4.0, dim=0)
+                cos = 0.65 * per_face.mean() + 0.35 * (id_weights * per_face).sum()
+            else:
+                cos = per_face.mean()
             per_model[enc.name] = cos
             sims.append(cos)
 

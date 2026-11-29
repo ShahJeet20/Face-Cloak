@@ -92,15 +92,54 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     if getattr(args, "check_weights", False):
         return _cmd_check_weights(getattr(args, "arcface_weights", None))
 
-    if args.export_onnx and args.mode != "generator":
+    if getattr(args, "train_generator", False):
+        args.mode = "generator"
+        args.universal = True
+        if args.export_onnx is None:
+            args.export_onnx = "__AUTO__"
+
+    if getattr(args, "data_dir", None) is not None:
+        args.input_dir = args.data_dir
+
+    export_onnx_raw = getattr(args, "export_onnx", None)
+    export_onnx_flag = export_onnx_raw is not None and export_onnx_raw is not False
+    onnx_output_path: Optional[Path] = None
+    if isinstance(export_onnx_raw, str) and export_onnx_raw != "__AUTO__":
+        onnx_output_path = Path(export_onnx_raw)
+        if getattr(args, "output_dir", None) is None:
+            args.output_dir = onnx_output_path.parent
+    if getattr(args, "output_dir", None) is None:
+        args.output_dir = (
+            ML_CORE_DIR / "output" / "p3_onnx_real"
+            if args.mode == "generator"
+            else ML_CORE_DIR / "outputs"
+        )
+
+    if export_onnx_flag and args.mode != "generator":
         print(
-            "Error: '--export-onnx' requires '--mode generator'.",
+            "Error: '--export-onnx' requires '--mode generator' or '--train-generator'.",
             file=sys.stderr,
         )
         return 1
 
     device = resolve_device(args.device)
     steps = args.steps if args.steps is not None else (30 if args.synthetic else 100)
+    lr = args.lr if args.lr is not None else (0.003 if args.mode == "generator" else 0.005)
+    perceptual_weight = (
+        args.perceptual_weight
+        if args.perceptual_weight is not None
+        else (0.25 if args.mode == "generator" else 0.65)
+    )
+    tv_weight = (
+        args.tv_weight
+        if args.tv_weight is not None
+        else (0.12 if (args.mode == "generator" or getattr(args, "universal", False)) else 0.08)
+    )
+    l2_weight = (
+        args.l2_weight
+        if getattr(args, "l2_weight", None) is not None
+        else (4.0 if args.mode == "generator" else 0.0)
+    )
 
     if args.synthetic:
         print(f"Generating synthetic 160x160 face tensors for quick test (steps={steps})...")
@@ -141,21 +180,26 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     else:
         encoder = facenet
 
+    universal_flag = bool(getattr(args, "universal", False) or args.mode == "universal")
     config = OptimizationConfig(
         eps=args.eps,
         steps=steps,
         batch_size=args.batch_size,
-        lr=args.lr,
+        lr=lr,
         perceptual_metric=args.perceptual,
-        perceptual_weight=args.perceptual_weight,
+        perceptual_weight=perceptual_weight,
         eot_samples=args.eot_samples,
         use_diff_jpeg=not args.no_diff_jpeg,
         seed=args.seed,
         mode=args.mode,
-        tv_weight=args.tv_weight,
+        tv_weight=tv_weight,
         adaptive_ensemble=args.adaptive_ensemble,
         target_weight=args.target_weight,
-        export_onnx=args.export_onnx,
+        export_onnx=export_onnx_flag,
+        universal_multi_identity=True if universal_flag else None,
+        epochs=getattr(args, "epochs", None),
+        l2_weight=l2_weight,
+        onnx_output_path=onnx_output_path,
     )
 
     optimizer = AdversarialOptimizer(
@@ -181,6 +225,13 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     print(f"  Clean cosine sim:        {result.clean_cosine_similarity:.4f}")
     print(f"  Cloaked cosine sim:      {result.cloaked_cosine_similarity:.4f}")
     print(f"  Robust (JPEG+EoT) sim:   {result.robust_cloaked_cosine_similarity:.4f}")
+    if result.multi_identity_stats is not None:
+        ms = result.multi_identity_stats
+        print(
+            f"  Multi-Identity ({ms['num_faces']} faces): "
+            f"max_sim={ms['max_cloaked_similarity']:.4f} | "
+            f"below_thr={ms['faces_below_threshold']}/{ms['num_faces']}"
+        )
     if result.target_clean_sim is not None and result.target_cloaked_sim is not None:
         print(
             f"  Target decoy sim:        {result.target_clean_sim:.4f} -> "
@@ -211,15 +262,193 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_optimize_args(opt_p: argparse.ArgumentParser, is_root: bool = False) -> None:
+    if not is_root:
+        opt_p.add_argument(
+            "--input-dir",
+            type=Path,
+            default=ML_CORE_DIR / "data" / "enrollment",
+            help="Directory containing enrollment face images",
+        )
+        opt_p.add_argument(
+            "--output-dir",
+            type=Path,
+            default=None,
+            help="Output directory for perturbation.npy, metadata.json, and preview.png",
+        )
+        opt_p.add_argument(
+            "--device",
+            choices=("auto", "cuda", "cpu"),
+            default="auto",
+            help="Compute device (default: auto)",
+        )
+        opt_p.add_argument(
+            "--check-weights",
+            action="store_true",
+            help="Report whether real ArcFace weights are loaded or using fallback surrogate",
+        )
+    else:
+        opt_p.add_argument(
+            "--input-dir",
+            type=Path,
+            default=ML_CORE_DIR / "data" / "enrollment",
+            help=argparse.SUPPRESS,
+        )
+        opt_p.add_argument("--output-dir", type=Path, default=None, help=argparse.SUPPRESS)
+        opt_p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto", help=argparse.SUPPRESS)
+
+    opt_p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Alias for --input-dir (directory of face images for training/optimization)",
+    )
+    opt_p.add_argument(
+        "--train-generator",
+        action="store_true",
+        help="Train the neural CloakGenerator on --data-dir/--input-dir and export generator.onnx",
+    )
+    opt_p.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        help="Number of training epochs in generator mode (logs Val Cos Sim & Val SSIM each epoch)",
+    )
+    opt_p.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="Run quick end-to-end test using generated synthetic face tensors",
+    )
+    opt_p.add_argument(
+        "--no-align",
+        action="store_true",
+        help="Skip MTCNN alignment when --input-dir already contains aligned 160x160 faces",
+    )
+    opt_p.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        help="Number of PGD optimization iterations (default: 100, or 30 with --synthetic)",
+    )
+    opt_p.add_argument(
+        "--batch-size",
+        type=int,
+        default=8,
+        help="Mini-batch size per step (default: 8)",
+    )
+    opt_p.add_argument(
+        "--eps",
+        type=float,
+        default=14.0 / 255.0,
+        help="L_inf perturbation budget in [0, 1] pixel space (default: 14/255 ≈ 0.0549)",
+    )
+    opt_p.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Optimizer learning rate (default: 0.005 PGD, 0.003 generator)",
+    )
+    opt_p.add_argument(
+        "--perceptual",
+        choices=("lpips", "ssim"),
+        default="lpips",
+        help="Perceptual penalty metric (default: lpips)",
+    )
+    opt_p.add_argument(
+        "--perceptual-weight",
+        type=float,
+        default=None,
+        help="Weight on perceptual penalty term (default: 0.65 PGD, 0.25 generator)",
+    )
+    opt_p.add_argument(
+        "--eot-samples",
+        type=int,
+        default=1,
+        help="Number of EoT+JPEG samples averaged per step (default: 1)",
+    )
+    opt_p.add_argument(
+        "--no-diff-jpeg",
+        action="store_true",
+        help="Disable DiffJPEG compression inside the optimization loop",
+    )
+    opt_p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    opt_p.add_argument("--quiet", action="store_true", help="Disable progress output")
+    opt_p.add_argument(
+        "--ensemble",
+        action="store_true",
+        help="Phase 2: joint FaceNet + ArcFace differentiable optimization",
+    )
+    opt_p.add_argument(
+        "--arcface-weights",
+        type=Path,
+        default=None,
+        help="Optional path to local PyTorch (.pth/.pt) or ONNX ArcFace weights",
+    )
+    opt_p.add_argument(
+        "--arcface-weight",
+        type=float,
+        default=0.5,
+        help="Loss weight in (0, 1) for ArcFace when --ensemble is enabled (default: 0.5)",
+    )
+    opt_p.add_argument(
+        "--mode",
+        choices=("pgd", "universal", "generator"),
+        default="pgd",
+        help="Perturbation mode: 'pgd' (Phase 1 default, alias 'universal') or 'generator' (Phase 2/3)",
+    )
+    opt_p.add_argument(
+        "--universal",
+        action="store_true",
+        help="Optimize a balanced universal cloak across multiple people in --input-dir simultaneously",
+    )
+    opt_p.add_argument(
+        "--export-onnx",
+        nargs="?",
+        const="__AUTO__",
+        default=None,
+        help="Export CloakGenerator to ONNX (optional target path, else <output-dir>/generator.onnx)",
+    )
+    opt_p.add_argument(
+        "--target-image",
+        type=Path,
+        default=None,
+        help="Phase 3: optional decoy face image for targeted identity cloaking",
+    )
+    opt_p.add_argument(
+        "--target-weight",
+        type=float,
+        default=1.0,
+        help="Weight on target decoy cosine similarity when --target-image is provided (default: 1.0)",
+    )
+    opt_p.add_argument(
+        "--tv-weight",
+        type=float,
+        default=None,
+        help="Total Variation smoothness penalty weight (default: 0.08 single, 0.12 universal/generator)",
+    )
+    opt_p.add_argument(
+        "--l2-weight",
+        type=float,
+        default=None,
+        help="L2 residual magnitude regularization weight (default: 0.0 PGD, 4.0 generator)",
+    )
+    opt_p.add_argument(
+        "--adaptive-ensemble",
+        action="store_true",
+        help="Phase 3: dynamically weight ensemble loss toward harder-to-fool recognizer",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Face-Cloak Adversarial ML Core CLI (enrollment & PGD optimization)."
+        description="Face-Cloak Adversarial ML Core CLI (enrollment, bounded PGD, and neural generator)."
     )
     parser.add_argument(
         "--check-weights",
         action="store_true",
         help="Check whether real ArcFace weights are loaded or using fallback surrogate",
     )
+    _add_optimize_args(parser, is_root=True)
     sub = parser.add_subparsers(dest="command", required=False)
 
     # --- enroll ---
@@ -262,141 +491,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # --- optimize ---
-    opt_p = sub.add_parser("optimize", help="Optimize a universal adversarial perturbation.")
-    opt_p.add_argument(
-        "--input-dir",
-        type=Path,
-        default=ML_CORE_DIR / "data" / "enrollment",
-        help="Directory containing enrollment face images",
+    opt_p = sub.add_parser(
+        "optimize",
+        help="Optimize a universal adversarial perturbation.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  Bounded multi-identity perturbation.npy (Option 1):\n"
+            "    python main.py optimize --universal --input-dir data/enrollment --output-dir output/my_cloak --eps 0.055 --steps 100\n"
+            "  Train & export universal neural generator.onnx on real faces (Option 2):\n"
+            "    python main.py --train-generator --data-dir data/enrollment --epochs 15 --eps 0.06 --export-onnx output/p3_onnx_real/generator.onnx\n"
+        ),
     )
-    opt_p.add_argument(
-        "--output-dir",
-        type=Path,
-        default=ML_CORE_DIR / "outputs",
-        help="Output directory for perturbation.npy, metadata.json, and preview.png",
-    )
-    opt_p.add_argument(
-        "--synthetic",
-        action="store_true",
-        help="Run quick end-to-end test using generated synthetic face tensors",
-    )
-    opt_p.add_argument(
-        "--no-align",
-        action="store_true",
-        help="Skip MTCNN alignment when --input-dir already contains aligned 160x160 faces",
-    )
-    opt_p.add_argument(
-        "--steps",
-        type=int,
-        default=None,
-        help="Number of PGD optimization iterations (default: 100, or 30 with --synthetic)",
-    )
-    opt_p.add_argument(
-        "--batch-size",
-        type=int,
-        default=8,
-        help="Mini-batch size per PGD step (default: 8)",
-    )
-    opt_p.add_argument(
-        "--eps",
-        type=float,
-        default=16.0 / 255.0,
-        help="L_inf perturbation budget in [0, 1] pixel space (default: 16/255 ≈ 0.0627)",
-    )
-    opt_p.add_argument(
-        "--lr",
-        type=float,
-        default=0.005,
-        help="Adam-PGD learning rate (default: 0.005)",
-    )
-    opt_p.add_argument(
-        "--perceptual",
-        choices=("lpips", "ssim"),
-        default="lpips",
-        help="Perceptual penalty metric (default: lpips)",
-    )
-    opt_p.add_argument(
-        "--perceptual-weight",
-        type=float,
-        default=0.5,
-        help="Weight on perceptual penalty term (default: 0.5)",
-    )
-    opt_p.add_argument(
-        "--eot-samples",
-        type=int,
-        default=1,
-        help="Number of EoT+JPEG samples averaged per step (default: 1)",
-    )
-    opt_p.add_argument(
-        "--no-diff-jpeg",
-        action="store_true",
-        help="Disable DiffJPEG compression inside the optimization loop",
-    )
-    opt_p.add_argument(
-        "--device",
-        choices=("auto", "cuda", "cpu"),
-        default="auto",
-        help="Compute device (default: auto)",
-    )
-    opt_p.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
-    opt_p.add_argument("--quiet", action="store_true", help="Disable tqdm progress bar")
-    opt_p.add_argument(
-        "--ensemble",
-        action="store_true",
-        help="Phase 2: joint FaceNet + ArcFace differentiable optimization",
-    )
-    opt_p.add_argument(
-        "--arcface-weights",
-        type=Path,
-        default=None,
-        help="Optional path to local PyTorch (.pth/.pt) or ONNX ArcFace weights",
-    )
-    opt_p.add_argument(
-        "--arcface-weight",
-        type=float,
-        default=0.5,
-        help="Loss weight in (0, 1) for ArcFace when --ensemble is enabled (default: 0.5)",
-    )
-    opt_p.add_argument(
-        "--mode",
-        choices=("pgd", "universal", "generator"),
-        default="pgd",
-        help="Perturbation mode: 'pgd' (Phase 1 default, alias 'universal') or 'generator' (Phase 2/3)",
-    )
-    opt_p.add_argument(
-        "--export-onnx",
-        action="store_true",
-        help="Phase 3: export CloakGenerator to generator.onnx (opset 17) when --mode generator",
-    )
-    opt_p.add_argument(
-        "--target-image",
-        type=Path,
-        default=None,
-        help="Phase 3: optional decoy face image for targeted identity cloaking",
-    )
-    opt_p.add_argument(
-        "--target-weight",
-        type=float,
-        default=1.0,
-        help="Weight on target decoy cosine similarity when --target-image is provided (default: 1.0)",
-    )
-    opt_p.add_argument(
-        "--tv-weight",
-        type=float,
-        default=0.0,
-        help="Phase 3: Total Variation smoothness penalty weight (default: 0.0, try 0.05)",
-    )
-    opt_p.add_argument(
-        "--adaptive-ensemble",
-        action="store_true",
-        help="Phase 3: dynamically weight ensemble loss toward harder-to-fool recognizer",
-    )
-    opt_p.add_argument(
-        "--check-weights",
-        action="store_true",
-        help="Report whether real ArcFace weights are loaded or using fallback surrogate",
-    )
-
+    _add_optimize_args(opt_p, is_root=False)
     return parser
 
 
@@ -408,6 +515,8 @@ def main() -> int:
         if args.command is None:
             if args.check_weights:
                 return _cmd_check_weights()
+            if getattr(args, "train_generator", False):
+                return _cmd_optimize(args)
             parser.print_help()
             return 2
         if args.command == "enroll":

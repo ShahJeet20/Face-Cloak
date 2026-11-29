@@ -65,7 +65,7 @@ class TestProtectionScoreCard(unittest.TestCase):
     """ProtectionScoreCard must render the right colour band per score."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
         from ui.src.controls import ProtectionScoreCard
         self.card = ProtectionScoreCard()
 
@@ -113,7 +113,7 @@ class TestStrengthSlider(unittest.TestCase):
     """StrengthSlider emits float values in [0, 2] and clamps correctly."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
         from ui.src.controls import StrengthSlider
         self.slider = StrengthSlider(default=1.0)
         self._emitted: list[float] = []
@@ -156,7 +156,7 @@ class TestMockWorkerFrames(unittest.TestCase):
     """PipelineWorker in mock mode must emit correctly-shaped BGR frames."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
 
     def test_mock_frames_emitted(self):
         from ui.src.worker import PipelineWorker
@@ -213,7 +213,7 @@ class TestScorerWorkerThrottle(unittest.TestCase):
     """ScorerWorker must only emit score_ready every throttle_frames calls."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
 
     def test_throttle_ratio(self):
         from ui.src.worker import ScorerWorker
@@ -234,7 +234,7 @@ class TestScorerWorkerThrottle(unittest.TestCase):
         # Give the worker time to process and dispatch queued signals
         _pump_events_until(lambda: len(scores) >= 1, timeout_s=2.0)
         time.sleep(0.15)
-        _get_app().processEvents()
+        app = _get_app().processEvents()
         worker.stop()
 
         # Expect floor(20 / 5) = 4 score emissions (may be fewer if queue drops)
@@ -346,7 +346,7 @@ class TestSimilarityBadge(unittest.TestCase):
     """SimilarityBadge must reflect protected/matched state correctly."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
         from ui.src.video_panels import SimilarityBadge
         self.badge = SimilarityBadge()
 
@@ -385,7 +385,7 @@ class TestVideoLabel(unittest.TestCase):
     """VideoLabel must accept a BGR frame without crashing."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
         from ui.src.video_panels import VideoLabel
         self.label = VideoLabel("Test Panel")
 
@@ -412,7 +412,7 @@ class TestMainWindowTabs(unittest.TestCase):
     """MainWindow must wrap Live Video, Photo Upload, and Stress-Test tabs in QTabWidget."""
 
     def test_two_tabs_present_in_mock_mode(self):
-        _get_app()
+        app = _get_app()
         from ui.src.main_window import MainWindow
 
         win = MainWindow(mock=True, no_vcam=True, width=160, height=120, target_fps=30.0)
@@ -431,14 +431,14 @@ class TestMainWindowTabs(unittest.TestCase):
             self.assertEqual(win._tabs.currentIndex(), 0)
         finally:
             win.close()
-            _get_app().processEvents()
+            app = _get_app().processEvents()
 
 
 class TestUploadCloakerTab(unittest.TestCase):
     """UploadCloakerTab loads, cloaks in a background QThread, updates badges, and saves."""
 
     def setUp(self):
-        _get_app()
+        app = _get_app()
 
     def test_mock_upload_cloak_and_save_flow(self):
         import cv2
@@ -575,7 +575,7 @@ class TestEndToEndIntegration(unittest.TestCase):
     def test_cross_module_imports_and_mesh_pipeline_contract(self):
         import importlib.util
 
-        _get_app()
+        app = _get_app()
         from video_pipeline.src.face_tracker import CANONICAL_MESH_UV, FaceTracker
         from video_pipeline.src.pipeline import CloakPipeline
         from ui.src.controls import ControlPanel
@@ -682,7 +682,7 @@ class TestPhase3Features(unittest.TestCase):
         win.close()
 
     def test_phase3_sidebar_controls_and_faces_telemetry(self):
-        _get_app()
+        app = _get_app()
         from ui.src.controls import ControlPanel
 
         ctrl = ControlPanel(
@@ -809,7 +809,7 @@ class TestPhase3Features(unittest.TestCase):
         import numpy as _np
         from ui.src.benchmark_tab import BenchmarkTab
 
-        _get_app()
+        app = _get_app()
         if not (importlib.util.find_spec("pandas") and importlib.util.find_spec("torch")):
             self.skipTest("evaluation deps (pandas/torch) not installed in this venv")
 
@@ -895,6 +895,46 @@ class TestPhase3Features(unittest.TestCase):
             self.assertTrue(os.path.isfile(bench_tab._last_result["json_path"]))
             self.assertTrue(os.path.isfile(bench_tab._last_result["csv_path"]))
             bench_tab.shutdown()
+
+    def test_auto_boost_defaults_and_generator_source_switching(self):
+        app = _get_app()
+        from ui.main import parse_args
+        from ui.src.controls import ControlPanel
+        from ui.src.main_window import MainWindow
+
+        # Default ON out of the box (for both single-face unseen visitors and multi-face), overridable to OFF
+        ctrl_single = ControlPanel(initial_max_faces=1)
+        self.assertTrue(ctrl_single.auto_boost_cb.isChecked())
+        ctrl_off = ControlPanel(initial_max_faces=1, initial_auto_boost=False)
+        self.assertFalse(ctrl_off.auto_boost_cb.isChecked())
+        ctrl_off.max_faces_spin.setValue(2)
+        self.assertFalse(ctrl_off.auto_boost_cb.isChecked())
+
+        ctrl_multi = ControlPanel(initial_max_faces=3)
+        self.assertTrue(ctrl_multi.auto_boost_cb.isChecked())
+
+        args = parse_args(["--mock", "--max-faces", "2", "--no-auto-boost"])
+        self.assertFalse(args.auto_boost)
+
+        win = MainWindow(mock=True, no_vcam=True, max_faces=2)
+        self.assertTrue(win._auto_boost)
+        self.assertTrue(win._controls.auto_boost_cb.isChecked())
+        win._controls.auto_boost_cb.setChecked(False)
+        self.assertFalse(win._auto_boost)
+
+        # Verify source switcher cleanly selects generator.onnx without crash
+        gen_path = os.path.join(_REPO_ROOT, "ml_core", "output", "p3_onnx_test", "generator.onnx")
+        win._controls.set_cloak_source(gen_path, emit=True)
+        self.assertEqual(win._generator_path, gen_path)
+
+        # Verify Strength slider updates worker strength and amplified panel contrast
+        win._controls.strength_slider.set_value(0.0)
+        app.processEvents()
+        self.assertAlmostEqual(win._pipeline_worker._strength, 0.0, places=2)
+        win._controls.strength_slider.set_value(1.75)
+        app.processEvents()
+        self.assertAlmostEqual(win._pipeline_worker._strength, 1.75, places=2)
+        win.close()
 
 
 # ===========================================================================

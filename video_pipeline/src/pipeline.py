@@ -39,6 +39,8 @@ class PipelineMetrics:
     strength: float
     face_count: int = 0
     face_bboxes: Tuple[BBox, ...] = ()
+    face_track_ids: Tuple[int, ...] = ()
+    face_strengths: Tuple[float, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -160,16 +162,19 @@ class CloakPipeline:
         strength: float = 1.0,
         enabled: bool = True,
         ema_alpha: float = 0.35,
-        base_epsilon: float = 20.0,
+        base_epsilon: float = 6.0,
         min_strength: float = 0.0,
         max_strength: float = 2.0,
         no_vcam: bool = False,
         mode: str = "bbox",
         anti_flicker: bool = False,
-        temporal_alpha: float = 0.65,
+        temporal_alpha: float = 0.80,
         max_faces: int = 1,
         adaptive_blend: bool = False,
         async_capture: bool = False,
+        auto_boost: bool = False,
+        auto_boost_threshold: float = 0.50,
+        auto_boost_max_strength: float = 1.50,
         generator_path: Optional[Union[str, Path]] = None,
         generator_backend: Optional[Any] = None,
         use_camera: bool = True,
@@ -199,11 +204,14 @@ class CloakPipeline:
                     anti_flicker=anti_flicker,
                     temporal_alpha=temporal_alpha,
                     adaptive_blend=adaptive_blend,
+                    auto_boost=auto_boost,
+                    auto_boost_threshold=auto_boost_threshold,
+                    auto_boost_max_strength=auto_boost_max_strength,
                 )
             elif perturbation_path is not None:
-                pert_bgr = load_perturbation(perturbation_path, input_color_space="RGB")
-                applier = PerturbationApplier(
-                    perturbation_bgr=pert_bgr,
+                applier = PerturbationApplier.from_file(
+                    perturbation_path,
+                    input_color_space="RGB",
                     strength=strength,
                     enabled=enabled,
                     base_epsilon=base_epsilon,
@@ -212,6 +220,9 @@ class CloakPipeline:
                     anti_flicker=anti_flicker,
                     temporal_alpha=temporal_alpha,
                     adaptive_blend=adaptive_blend,
+                    auto_boost=auto_boost,
+                    auto_boost_threshold=auto_boost_threshold,
+                    auto_boost_max_strength=auto_boost_max_strength,
                 )
             elif self.generator is not None:
                 applier = PerturbationApplier(
@@ -224,6 +235,9 @@ class CloakPipeline:
                     anti_flicker=anti_flicker,
                     temporal_alpha=temporal_alpha,
                     adaptive_blend=adaptive_blend,
+                    auto_boost=auto_boost,
+                    auto_boost_threshold=auto_boost_threshold,
+                    auto_boost_max_strength=auto_boost_max_strength,
                 )
             else:
                 raise ValueError(
@@ -313,6 +327,23 @@ class CloakPipeline:
 
     def set_adaptive_blend(self, value: bool) -> None:
         self.applier.adaptive_blend = value
+
+    @property
+    def auto_boost(self) -> bool:
+        return self.applier.auto_boost
+
+    @auto_boost.setter
+    def auto_boost(self, value: bool) -> None:
+        self.applier.auto_boost = value
+
+    def set_auto_boost(self, value: bool) -> None:
+        self.applier.set_auto_boost(value)
+
+    def update_face_similarity(self, track_id: int, similarity: float) -> float:
+        return self.applier.update_face_similarity(track_id, similarity)
+
+    def get_face_strengths(self) -> Dict[int, float]:
+        return self.applier.get_face_strengths()
 
     def update_perturbation(
         self,
@@ -437,17 +468,26 @@ class CloakPipeline:
         per_face_perts: Optional[list[Optional[np.ndarray]]] = None
         if self.generator is not None and regions and self.applier.enabled and self.applier.strength > 0.0:
             frame_h, frame_w = raw_frame.shape[:2]
-            per_face_perts = []
-            for reg in regions:
+            valid_indices: list[int] = []
+            valid_rois: list[np.ndarray] = []
+            per_face_perts = [None] * len(regions)
+            for idx, reg in enumerate(regions):
                 rx, ry, rw, rh = reg.bbox
                 x1 = max(0, rx)
                 y1 = max(0, ry)
                 x2 = min(frame_w, rx + rw)
                 y2 = min(frame_h, ry + rh)
                 if x2 > x1 and y2 > y1:
-                    per_face_perts.append(self.generator.generate_bgr(raw_frame[y1:y2, x1:x2]))
+                    valid_indices.append(idx)
+                    valid_rois.append(raw_frame[y1:y2, x1:x2])
+
+            if valid_rois:
+                if len(valid_rois) > 1 and hasattr(self.generator, "generate_batch_bgr"):
+                    gen_outs = self.generator.generate_batch_bgr(valid_rois)
                 else:
-                    per_face_perts.append(None)
+                    gen_outs = [self.generator.generate_bgr(roi) for roi in valid_rois]
+                for idx, g_out in zip(valid_indices, gen_outs):
+                    per_face_perts[idx] = g_out
 
         cloaked_frame, amplified_pert = self.applier.apply_many(
             raw_frame,
@@ -495,6 +535,8 @@ class CloakPipeline:
             strength=self.applier.strength,
             face_count=len(regions),
             face_bboxes=tuple(r.bbox for r in regions),
+            face_track_ids=tuple(r.track_id for r in regions),
+            face_strengths=tuple(self.applier.get_face_strength(r.track_id) for r in regions),
         )
 
         return FrameResult(

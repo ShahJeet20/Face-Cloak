@@ -83,7 +83,7 @@ class VirtualCameraOutput:
 
         if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
             frame_bgr = cv2.resize(
-                frame_bgr, (self.width, self.height), interpolation=cv2.INTER_LINEAR
+                frame_bgr, (self.width, self.height), interpolation=cv2.INTER_LANCZOS4
             )
 
         frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)

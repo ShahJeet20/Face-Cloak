@@ -416,6 +416,9 @@ class FaceTracker:
             raw_y = float(rel.ymin) * frame_h
             if raw_w <= 1.0 or raw_h <= 1.0:
                 continue
+            # Match MTCNN's forehead/chin framing so ml_core perturbations align accurately.
+            raw_y -= 0.10 * raw_h
+            raw_h *= 1.12
             if self.bbox_padding > 0.0:
                 pad_x = raw_w * self.bbox_padding
                 pad_y = raw_h * self.bbox_padding

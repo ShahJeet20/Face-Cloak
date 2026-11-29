@@ -374,13 +374,34 @@ def _discover_cloak_sources() -> list[tuple[str, str]]:
     repo_root = Path(__file__).resolve().parents[2]
     output_dir = repo_root / "ml_core" / "output"
     found: list[tuple[str, str]] = []
+    seen_resolved: set[str] = set()
+
+    def _add(label: str, path: Path) -> None:
+        key = str(path.resolve())
+        if path.is_file() and key not in seen_resolved:
+            seen_resolved.add(key)
+            found.append((label, str(path)))
+
     if not output_dir.is_dir():
         return found
-    for ext, tag in ((".npy", "PGD"), (".onnx", "ONNX"), (".pt", "PyTorch")):
+
+    # Prioritize primary one-click demo profiles at the top of the dropdown
+    _add("perturbation.npy (Personalized)", output_dir / "my_cloak" / "perturbation.npy")
+    _add(
+        "generator.onnx (Real-Face Universal Generator)",
+        output_dir / "p3_onnx_real" / "generator.onnx",
+    )
+    _add(
+        "generator.onnx (Universal Neural Generator)",
+        output_dir / "p3_onnx_test" / "generator.onnx",
+    )
+
+    for ext, tag in ((".npy", "PGD"), (".onnx", "Universal Generator"), (".pt", "PyTorch Generator")):
         for p in sorted(output_dir.rglob(f"*{ext}")):
             if p.name in ("perturbation.npy", "generator.onnx", "generator.pt"):
-                rel = f"{p.parent.name}/{p.name} ({tag})"
-                found.append((rel, str(p)))
+                kind = "Universal PGD" if (ext == ".npy" and "universal" in p.parent.name.lower()) else tag
+                rel = f"{p.parent.name}/{p.name} ({kind})"
+                _add(rel, p)
     return found
 
 
@@ -399,6 +420,7 @@ class ControlPanel(QWidget):
     max_faces_changed = Signal(int)
     adaptive_blend_changed = Signal(bool)
     async_capture_changed = Signal(bool)
+    auto_boost_changed = Signal(bool)
     cloak_source_changed = Signal(str)
 
     def __init__(
@@ -409,12 +431,14 @@ class ControlPanel(QWidget):
         initial_max_faces: int = 1,
         initial_adaptive_blend: bool = True,
         initial_async_capture: bool = True,
+        initial_auto_boost: bool | None = None,
         initial_source_path: str | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
         self.setFixedWidth(290)
         self.setStyleSheet("ControlPanel { background-color: #1e1e1e; }")
+        self._auto_boost_user_override = initial_auto_boost is not None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
@@ -470,12 +494,12 @@ class ControlPanel(QWidget):
             "QSpinBox { background-color: #2a2a2a; color: #f0f0f0; border: 1px solid #3a3a3a; "
             "border-radius: 5px; padding: 2px 4px; font-size: 11px; }"
         )
-        self.max_faces_spin.valueChanged.connect(self.max_faces_changed)
+        self.max_faces_spin.valueChanged.connect(self._on_max_faces_value_changed)
         mode_row.addWidget(faces_lbl)
         mode_row.addWidget(self.max_faces_spin)
         layout.addLayout(mode_row)
 
-        # Phase 3 checkboxes: Anti-Flicker, Adaptive Blend, Threaded Capture
+        # Phase 3 checkboxes: Anti-Flicker, Adaptive Blend, Threaded Capture, Auto-Boost
         self.anti_flicker_cb = QCheckBox("Anti-Flicker Stabilization")
         self.anti_flicker_cb.setChecked(bool(initial_anti_flicker))
         self.anti_flicker_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
@@ -496,6 +520,17 @@ class ControlPanel(QWidget):
         p3_cb_row.addWidget(self.async_capture_cb)
         layout.addLayout(p3_cb_row)
 
+        resolved_auto_boost = (
+            bool(initial_auto_boost)
+            if initial_auto_boost is not None
+            else True
+        )
+        self.auto_boost_cb = QCheckBox("Auto-Boost Unseen Faces (≤1.50)")
+        self.auto_boost_cb.setChecked(resolved_auto_boost)
+        self.auto_boost_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
+        self.auto_boost_cb.toggled.connect(self._on_auto_boost_toggled)
+        layout.addWidget(self.auto_boost_cb)
+
         # Cloak Source / Profile selector
         src_row = QHBoxLayout()
         src_lbl = QLabel("Source")
@@ -505,7 +540,7 @@ class ControlPanel(QWidget):
         for label_text, path_str in _discover_cloak_sources():
             self.cloak_source_combo.addItem(label_text, path_str)
         if initial_source_path:
-            existing_idx = self.cloak_source_combo.findData(str(initial_source_path))
+            existing_idx = self._find_source_index(str(initial_source_path))
             if existing_idx < 0:
                 self.cloak_source_combo.insertItem(
                     0, Path(initial_source_path).name, str(initial_source_path)
@@ -563,6 +598,30 @@ class ControlPanel(QWidget):
 
         layout.addStretch()
 
+    def _on_max_faces_value_changed(self, value: int) -> None:
+        self.max_faces_changed.emit(value)
+        if value > 1 and not self._auto_boost_user_override and not self.auto_boost_cb.isChecked():
+            self.auto_boost_cb.setChecked(True)
+
+    def _on_auto_boost_toggled(self, checked: bool) -> None:
+        if self.sender() is self.auto_boost_cb and self.auto_boost_cb.isVisible():
+            self._auto_boost_user_override = True
+        self.auto_boost_changed.emit(checked)
+
+    def _find_source_index(self, path: str) -> int:
+        idx = self.cloak_source_combo.findData(path)
+        if idx >= 0:
+            return idx
+        try:
+            target_res = str(Path(path).resolve())
+            for i in range(self.cloak_source_combo.count()):
+                item_data = str(self.cloak_source_combo.itemData(i) or "")
+                if item_data and str(Path(item_data).resolve()) == target_res:
+                    return i
+        except Exception:
+            pass
+        return -1
+
     def _on_source_combo_changed(self, _idx: int) -> None:
         data = str(self.cloak_source_combo.currentData() or "")
         if data:
@@ -581,7 +640,7 @@ class ControlPanel(QWidget):
 
     def set_cloak_source(self, path: str, emit: bool = False) -> None:
         """Select or insert a perturbation/generator profile path cleanly."""
-        idx = self.cloak_source_combo.findData(path)
+        idx = self._find_source_index(path)
         self.cloak_source_combo.blockSignals(True)
         if idx < 0:
             self.cloak_source_combo.insertItem(0, f"{Path(path).parent.name}/{Path(path).name}", path)

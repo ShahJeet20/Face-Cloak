@@ -141,6 +141,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Enable threaded background camera frame capture (default: enabled).",
     )
     parser.add_argument(
+        "--auto-boost",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        dest="auto_boost",
+        help="Automatically boost perturbation up to 1.50 for under-protected faces (default: enabled).",
+    )
+    parser.add_argument(
         "--generator",
         metavar="PATH",
         default=None,
@@ -224,6 +231,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         max_faces=max_faces,
         adaptive_blend=args.adaptive_blend,
         async_capture=args.async_capture,
+        auto_boost=args.auto_boost,
         generator_path=args.generator,
     )
     window.show()

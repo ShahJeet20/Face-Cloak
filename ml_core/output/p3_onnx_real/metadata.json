@@ -1,0 +1,62 @@
+{
+  "clean_cosine_similarity": 1.0,
+  "cloaked_cosine_similarity": 0.07154836505651474,
+  "robust_cloaked_cosine_similarity": 0.0034796579275280237,
+  "final_ssim": 0.8545243740081787,
+  "final_lpips": 0.2690120041370392,
+  "eps": 0.06,
+  "eps_255": 15.299999999999999,
+  "runtime_sec": 82.26539770001546,
+  "perturbation_shape": [
+    160,
+    160,
+    3
+  ],
+  "perturbation_dtype": "float32",
+  "scale_format": "bounded_01",
+  "scale_note": "Bounded L_inf delta in [-eps, +eps] for [0, 1] RGB space.",
+  "onnx_telemetry": {
+    "onnx_path": "output\\p3_onnx_real\\generator.onnx",
+    "torch_cpu_latency_ms": 26.393,
+    "onnxruntime_available": true,
+    "parity_max_abs_diff": 2.523884177207947e-07,
+    "parity_passed": true,
+    "onnx_cpu_latency_ms": 17.917
+  },
+  "multi_identity_stats": {
+    "num_faces": 36,
+    "threshold": 0.6,
+    "mean_cloaked_similarity": 0.0715483612794843,
+    "max_cloaked_similarity": 0.3778921961784363,
+    "min_cloaked_similarity": -0.17662230134010315,
+    "max_robust_similarity": 0.5195127725601196,
+    "faces_below_threshold": 36,
+    "fraction_below_threshold": 1.0
+  },
+  "config": {
+    "eps": 0.06,
+    "steps": 100,
+    "batch_size": 8,
+    "lr": 0.003,
+    "perceptual_metric": "ssim",
+    "perceptual_weight": 0.35,
+    "eot_samples": 1,
+    "use_diff_jpeg": true,
+    "jpeg_quality_range": [
+      50,
+      95
+    ],
+    "seed": 42,
+    "mode": "generator",
+    "tv_weight": 0.15,
+    "adaptive_ensemble": false,
+    "target_weight": 1.0,
+    "export_onnx": true,
+    "universal_multi_identity": true,
+    "sim_threshold": 0.6,
+    "epochs": 15,
+    "l2_weight": 5.0,
+    "onnx_output_path": "output\\p3_onnx_real\\generator.onnx"
+  },
+  "encoder": "FaceNet(vggface2)"
+}

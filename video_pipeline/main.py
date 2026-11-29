@@ -163,8 +163,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--base-epsilon",
         type=float,
-        default=20.0,
-        help="Pixel-space perturbation budget at strength=1.0 (default: 20.0)",
+        default=6.0,
+        help="Pixel-space perturbation budget at strength=1.0 (default: 6.0, hard ceiling <= 8.0)",
     )
     parser.add_argument(
         "--no-vcam",
@@ -197,8 +197,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--temporal-alpha",
         type=float,
-        default=0.65,
-        help="Temporal blend factor in (0, 1] for --anti-flicker (default: 0.65)",
+        default=0.80,
+        help="Temporal blend factor in (0, 1] for --anti-flicker (default: 0.80)",
     )
     parser.add_argument(
         "--max-faces",
@@ -215,6 +215,11 @@ def parse_args() -> argparse.Namespace:
         "--async-capture",
         action="store_true",
         help="Read webcam frames continuously on a background ThreadedCamera thread",
+    )
+    parser.add_argument(
+        "--auto-boost",
+        action="store_true",
+        help="Automatically scale per-face strength up to 1.50 for under-protected faces (cos sim > 0.50 / protection < ~87%%)",
     )
     parser.add_argument(
         "--generator",
@@ -258,6 +263,7 @@ def main() -> int:
             max_faces=args.max_faces,
             adaptive_blend=args.adaptive_blend,
             async_capture=args.async_capture,
+            auto_boost=args.auto_boost,
             generator_path=args.generator,
             detect_max_width=args.detect_width,
         )

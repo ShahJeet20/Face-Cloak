@@ -206,7 +206,7 @@ def load_enrollment_images(
         raise FileNotFoundError(f"Enrollment directory not found: {folder}")
 
     paths: Sequence[Path] = sorted(
-        p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+        p for p in folder.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
     )
     if max_images is not None:
         paths = paths[:max_images]

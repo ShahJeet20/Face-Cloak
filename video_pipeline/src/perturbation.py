@@ -75,7 +75,39 @@ def normalize_perturbation_array(
     elif color_space != "BGR":
         raise ValueError(f"Unsupported input_color_space '{input_color_space}'. Use 'RGB' or 'BGR'.")
 
+    # Safely normalize unscaled [0, 255] or pixel-space arrays back into [-1.0, 1.0].
+    max_abs = float(np.max(np.abs(data))) if data.size > 0 else 0.0
+    if max_abs > 1.5:
+        if float(np.min(data)) >= 0.0 and float(np.max(data)) > 32.0:
+            data = (data - 127.5) / 127.5
+        else:
+            scale_div = 255.0 if max_abs > 32.0 else max_abs
+            data = data / scale_div
+
+    data = np.clip(data, -1.0, 1.0)
     return np.ascontiguousarray(data, dtype=np.float32)
+
+
+def _read_perturbation_meta(path: Union[str, Path]) -> Dict[str, Any]:
+    meta_path = Path(path).with_name("metadata.json")
+    if meta_path.is_file():
+        try:
+            return json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _is_bounded_01_array(arr: np.ndarray, meta: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when ``arr`` already stores a bounded [-eps, +eps] delta in [0, 1] space."""
+    if meta:
+        fmt = str(meta.get("scale_format", "")).lower()
+        if fmt == "bounded_01":
+            return True
+        if "normalized to [-1.0, 1.0]" in str(meta.get("scale_note", "")).lower():
+            return False
+    max_abs = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+    return 0.0 < max_abs <= 0.25
 
 
 def load_perturbation(
@@ -142,26 +174,27 @@ def build_contour_feather_mask(
 
 
 def compute_adaptive_blend_weights(roi_bgr: np.ndarray) -> np.ndarray:
-    """Compute spatial luminance & edge/texture modulation weights in [0.14, 1.0].
+    """Compute spatial luminance & edge/texture modulation weights in [0.55, 1.0].
 
-    Attenuates perturbations on smooth skin and bright highlights while preserving
-    perturbation energy in textured facial regions (eyes, brows, mouth, edges).
+    Preserves full adversarial energy across normal skin tones and facial textures
+    while tapering smoothly on bright blown-out specular highlights (>210).
     """
     gray_u8 = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
     gray = gray_u8.astype(np.float32) * (1.0 / 255.0)
 
-    # Mid-tone weighting: peak 1.0 at mid-gray (0.5), tapered to 0.35 at 0.0 and 1.0.
-    lum_weight = 1.0 - 0.65 * (np.abs(2.0 * gray - 1.0) ** 1.5)
+    # Steep exponent keeps normal [0.12, 0.85] skin tones near ~0.97-1.0 while
+    # tapering extreme blown-out highlights cleanly to avoid bright-region artifacts.
+    lum_weight = 1.0 - 0.40 * (np.abs(2.0 * gray - 1.0) ** 6.0)
 
     # Local edge/texture energy via 3x3 Sobel gradient magnitude + 5x5 local smoothing.
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     edge_mag = cv2.magnitude(gx, gy)
     edge_energy = cv2.blur(edge_mag, (5, 5))
-    tex_weight = edge_energy / (edge_energy + 0.15)
+    tex_weight = edge_energy / (edge_energy + 0.08)
 
-    weights = lum_weight * (0.40 + 0.60 * tex_weight)
-    return np.clip(weights, 0.14, 1.0).astype(np.float32)[:, :, None]
+    weights = lum_weight * (0.97 + 0.03 * tex_weight)
+    return np.clip(weights, 0.55, 1.0).astype(np.float32)[:, :, None]
 
 
 def warp_perturbation_to_mesh(
@@ -171,7 +204,7 @@ def warp_perturbation_to_mesh(
     roi_h: int,
     out_delta: np.ndarray,
     contour_mask_u8: Optional[np.ndarray] = None,
-    feather_ratio: float = 0.08,
+    feather_ratio: float = 0.06,
 ) -> np.ndarray:
     """Piecewise-affine warp ``pert_bgr`` onto ``landmarks_roi`` inside a (roi_h, roi_w) ROI."""
     pert_h, pert_w = pert_bgr.shape[:2]
@@ -217,8 +250,8 @@ def warp_perturbation_to_mesh(
             pert_bgr[sy1:sy2, sx1:sx2],
             mat,
             (dw_c, dh_c),
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_REFLECT_101,
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
         )
 
         tri_mask = np.zeros((dh_c, dw_c), dtype=np.uint8)
@@ -307,8 +340,8 @@ class LiveGeneratorBackend:
         self._torch = torch
         self._device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        class _LocalGeneratorNet(nn.Module):
-            """Matches ml_core.src.optimizer.PerturbationGenerator layout."""
+        class _LegacyGeneratorNet(nn.Module):
+            """Legacy 2-stage generator layout for backward compatibility."""
 
             def __init__(self, eps: float, base_channels: int = 24) -> None:
                 super().__init__()
@@ -340,6 +373,46 @@ class LiveGeneratorBackend:
                 d = self.dec(b) + e1
                 return self.eps * torch.tanh(self.head(d))
 
+        class _ConvGNBlock(nn.Module):
+            def __init__(self, in_ch: int, out_ch: int, stride: int = 1) -> None:
+                super().__init__()
+                groups = 4 if out_ch % 4 == 0 else 1
+                self.block = nn.Sequential(
+                    nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1),
+                    nn.GroupNorm(groups, out_ch),
+                    nn.SiLU(),
+                )
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.block(x)
+
+        class _LocalGeneratorNet(nn.Module):
+            """Matches ml_core.src.generator.CloakGenerator multi-scale layout."""
+
+            def __init__(self, eps: float, base_channels: int = 24) -> None:
+                super().__init__()
+                self.eps = float(eps)
+                c = max(8, int(base_channels))
+                c2 = c * 2
+                self.e1 = nn.Sequential(_ConvGNBlock(3, c, stride=1), _ConvGNBlock(c, c, stride=1))
+                self.e2 = nn.Sequential(_ConvGNBlock(c, c2, stride=2), _ConvGNBlock(c2, c2, stride=1))
+                self.e3 = nn.Sequential(_ConvGNBlock(c2, c2, stride=2), _ConvGNBlock(c2, c2, stride=1))
+                self.up2 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+                self.d2 = _ConvGNBlock(c2 * 2, c2, stride=1)
+                self.up1 = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False)
+                self.d1 = _ConvGNBlock(c2 + c, c, stride=1)
+                self.head = nn.Conv2d(c, 3, kernel_size=3, stride=1, padding=1)
+
+            def forward(self, images_01: torch.Tensor) -> torch.Tensor:
+                f1 = self.e1(images_01)
+                f2 = self.e2(f1)
+                f3 = self.e3(f2)
+                g2 = self.d2(torch.cat([self.up2(f3), f2], dim=1))
+                g1 = self.d1(torch.cat([self.up1(g2), f1], dim=1))
+                raw = self.head(g1)
+                raw = raw - raw.mean(dim=(2, 3), keepdim=True)
+                return torch.tanh(raw) * self.eps
+
         try:
             ckpt = torch.load(self.model_path, map_location="cpu", weights_only=True)
         except Exception:
@@ -352,7 +425,11 @@ class LiveGeneratorBackend:
             model = ckpt
         elif isinstance(ckpt, dict):
             state = ckpt.get("state_dict", ckpt)
-            model = _LocalGeneratorNet(eps=self.eps)
+            model = (
+                _LegacyGeneratorNet(eps=self.eps)
+                if "enc1.0.weight" in state
+                else _LocalGeneratorNet(eps=self.eps)
+            )
             model.load_state_dict(state, strict=True)
         else:
             raise ValueError(f"Unsupported checkpoint format in {self.model_path}")
@@ -361,30 +438,48 @@ class LiveGeneratorBackend:
         self._torch_model = model
         self.backend_name = f"pytorch({self._device})"
 
-    def generate_bgr(self, face_roi_bgr: np.ndarray) -> np.ndarray:
-        """Generate a normalized (160, 160, 3) float32 BGR perturbation in [-1.0, 1.0]."""
+    def _preprocess_roi_nchw(self, face_roi_bgr: np.ndarray) -> np.ndarray:
         resized = cv2.resize(
             face_roi_bgr,
             (self.input_size, self.input_size),
-            interpolation=cv2.INTER_LINEAR,
+            interpolation=cv2.INTER_CUBIC,
         )
         rgb_01 = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
-        nchw = np.transpose(rgb_01, (2, 0, 1))[None, ...].astype(np.float32)
+        return np.transpose(rgb_01, (2, 0, 1)).astype(np.float32)
 
+    def _postprocess_nchw_to_bgr(self, sample_chw: np.ndarray) -> np.ndarray:
+        """Convert generator output to a bounded [-eps, +eps] float32 BGR delta in [0, 1] space."""
+        norm_scale = self.eps if self.eps > 1e-8 else (16.0 / 255.0)
+        data = np.asarray(sample_chw, dtype=np.float32)
+        if data.ndim == 4 and data.shape[0] == 1 and data.shape[1] == 3:
+            data = np.transpose(data[0], (1, 2, 0))
+        elif data.ndim == 3 and data.shape[0] == 3 and data.shape[2] != 3:
+            data = np.transpose(data, (1, 2, 0))
+        bgr = data[:, :, ::-1]
+        max_abs = float(np.max(np.abs(bgr))) if bgr.size > 0 else 0.0
+        if max_abs > 1.5:
+            bgr = bgr / 255.0
+        elif max_abs > max(0.25, norm_scale * 1.5):
+            bgr = bgr * norm_scale
+        return np.ascontiguousarray(np.clip(bgr, -norm_scale, norm_scale), dtype=np.float32)
+
+    def generate_batch_bgr(self, face_rois_bgr: Sequence[np.ndarray]) -> list[np.ndarray]:
+        """Generate bounded [-eps, +eps] (160, 160, 3) float32 BGR deltas for a batch of face ROIs."""
+        if not face_rois_bgr:
+            return []
+        batch_nchw = np.stack([self._preprocess_roi_nchw(roi) for roi in face_rois_bgr], axis=0)
         if self._session is not None:
-            raw_out = self._session.run(None, {self._input_name: nchw})[0]
+            raw_out = self._session.run(None, {self._input_name: batch_nchw})[0]
         else:
             assert self._torch is not None and self._torch_model is not None
             with self._torch.no_grad():
-                tensor_in = self._torch.from_numpy(nchw).to(self._device)
+                tensor_in = self._torch.from_numpy(batch_nchw).to(self._device)
                 raw_out = self._torch_model(tensor_in).detach().cpu().numpy()
+        return [self._postprocess_nchw_to_bgr(raw_out[i]) for i in range(raw_out.shape[0])]
 
-        norm_scale = self.eps if self.eps > 1e-8 else 1.0
-        bgr = normalize_perturbation_array(raw_out, input_color_space="RGB")
-        # Normalize [-eps, eps] output to [-1, 1] if model outputs bounded [-eps, eps] deltas.
-        if float(np.max(np.abs(bgr))) <= norm_scale * 1.05:
-            bgr = bgr / norm_scale
-        return np.clip(bgr, -1.0, 1.0).astype(np.float32)
+    def generate_bgr(self, face_roi_bgr: np.ndarray) -> np.ndarray:
+        """Generate a bounded [-eps, +eps] (160, 160, 3) float32 BGR delta in [0, 1] space."""
+        return self.generate_batch_bgr([face_roi_bgr])[0]
 
 
 class PerturbationApplier:
@@ -401,14 +496,20 @@ class PerturbationApplier:
         perturbation_bgr: np.ndarray,
         strength: float = 1.0,
         enabled: bool = True,
-        base_epsilon: float = 20.0,
+        base_epsilon: float = 6.0,
         min_strength: float = 0.0,
         max_strength: float = 2.0,
-        amplification_gain: float = 4.0,
-        feather_ratio: float = 0.08,
+        amplification_gain: float = 10.0,
+        feather_ratio: float = 0.06,
         anti_flicker: bool = False,
-        temporal_alpha: float = 0.65,
+        temporal_alpha: float = 0.80,
         adaptive_blend: bool = False,
+        auto_boost: bool = False,
+        auto_boost_threshold: float = 0.50,
+        auto_boost_max_strength: float = 1.50,
+        max_pixel_delta: Optional[float] = None,
+        source_label: str = "array",
+        log_diagnostics: bool = True,
     ) -> None:
         if min_strength < 0.0 or max_strength < min_strength:
             raise ValueError("Invalid strength bounds.")
@@ -423,8 +524,19 @@ class PerturbationApplier:
         self.max_strength = float(max_strength)
         self.amplification_gain = float(amplification_gain)
         self.feather_ratio = float(feather_ratio)
+        if max_pixel_delta is not None:
+            self.max_pixel_delta: Optional[float] = max(0.0, float(max_pixel_delta))
+        elif self.base_epsilon <= 10.0:
+            # Enforce hard +/-8.0/255 (~+/-0.031 in [-1, 1]) visual quality ceiling by default
+            self.max_pixel_delta = 8.0
+        else:
+            self.max_pixel_delta = None
+        self._source_label = str(source_label)
+        self._log_diagnostics = bool(log_diagnostics)
+        self._logged_keys: Dict[int, Tuple[Any, ...]] = {}
 
         normalized = normalize_perturbation_array(perturbation_bgr, input_color_space="BGR")
+        self._is_bounded_01 = _is_bounded_01_array(normalized)
         self._perturbation_raw_bgr = normalized
         self._perturbation_bgr = self._prepare_perturbation(normalized)
         self._strength = self._clamp_strength(strength)
@@ -432,14 +544,18 @@ class PerturbationApplier:
         self._anti_flicker = bool(anti_flicker)
         self._temporal_alpha = float(temporal_alpha)
         self._adaptive_blend = bool(adaptive_blend)
+        self._auto_boost = bool(auto_boost)
+        self._auto_boost_threshold = float(auto_boost_threshold)
+        self._auto_boost_max_strength = float(auto_boost_max_strength)
 
         # Reusable ROI scratch buffers (sized to current ROI when needed, never returned directly).
         self._delta_buf: Optional[np.ndarray] = None
         self._roi_f32_buf: Optional[np.ndarray] = None
         self._contour_mask_u8: Optional[np.ndarray] = None
 
-        # Per-track anti-flicker state: {track_id: (bbox, scaled_delta_f32)}.
+        # Per-track anti-flicker & auto-boost state: {track_id: ...}.
         self._prev_roi_states: Dict[int, Tuple[BBox, np.ndarray]] = {}
+        self._face_strength_overrides: Dict[int, float] = {}
 
     def _prepare_perturbation(self, pert_bgr: np.ndarray) -> np.ndarray:
         """Apply cosine feather mask once onto the canonical perturbation tensor for bbox mode."""
@@ -457,8 +573,13 @@ class PerturbationApplier:
         **kwargs: object,
     ) -> "PerturbationApplier":
         """Construct a PerturbationApplier directly from a ``.npy`` file."""
-        pert_bgr = load_perturbation(path, input_color_space=input_color_space)
-        return cls(perturbation_bgr=pert_bgr, **kwargs)  # type: ignore[arg-type]
+        p = Path(path)
+        pert_bgr = load_perturbation(p, input_color_space=input_color_space)
+        meta = _read_perturbation_meta(p)
+        kwargs.setdefault("source_label", p.name)
+        inst = cls(perturbation_bgr=pert_bgr, **kwargs)  # type: ignore[arg-type]
+        inst._is_bounded_01 = _is_bounded_01_array(pert_bgr, meta)
+        return inst
 
     def _clamp_strength(self, value: float) -> float:
         return max(self.min_strength, min(self.max_strength, float(value)))
@@ -471,7 +592,13 @@ class PerturbationApplier:
     @strength.setter
     def strength(self, value: float) -> None:
         with self._lock:
-            self._strength = self._clamp_strength(value)
+            new_val = self._clamp_strength(value)
+            if abs(new_val - self._strength) > 1e-6:
+                # Let manual slider adjustments reset auto-boost and anti-flicker lag immediately.
+                self._face_strength_overrides.clear()
+                self._prev_roi_states.clear()
+                self._logged_keys.clear()
+            self._strength = new_val
 
     @property
     def enabled(self) -> bool:
@@ -508,6 +635,55 @@ class PerturbationApplier:
             self._adaptive_blend = bool(value)
 
     @property
+    def auto_boost(self) -> bool:
+        with self._lock:
+            return self._auto_boost
+
+    @auto_boost.setter
+    def auto_boost(self, value: bool) -> None:
+        with self._lock:
+            self._auto_boost = bool(value)
+            if not self._auto_boost:
+                self._face_strength_overrides.clear()
+
+    def set_auto_boost(self, value: bool) -> None:
+        self.auto_boost = value
+
+    def update_face_similarity(self, track_id: int, similarity: float) -> float:
+        """Scale up perturbation strength for an under-protected face up to safe cap."""
+        with self._lock:
+            if not self._auto_boost or self._strength <= 0.0:
+                return self._strength
+            sim = float(similarity)
+            cur = self._face_strength_overrides.get(track_id, self._strength)
+            cap = max(self._strength, min(self.max_strength, self._auto_boost_max_strength))
+            if sim > self._auto_boost_threshold:
+                denom = max(1e-6, 1.0 - self._auto_boost_threshold)
+                excess = min(1.0, max(0.0, (sim - self._auto_boost_threshold) / denom))
+                step = 0.25 + 0.35 * excess
+                nxt = self._clamp_strength(min(cap, max(self._strength, cur) + step))
+                self._face_strength_overrides[track_id] = nxt
+                return nxt
+            if sim <= self._auto_boost_threshold - 0.15 and track_id in self._face_strength_overrides:
+                nxt = max(self._strength, cur - 0.03)
+                if nxt <= self._strength + 1e-4:
+                    del self._face_strength_overrides[track_id]
+                    return self._strength
+                self._face_strength_overrides[track_id] = nxt
+                return nxt
+            return max(self._strength, cur)
+
+    def get_face_strength(self, track_id: int) -> float:
+        with self._lock:
+            if self._auto_boost and track_id in self._face_strength_overrides:
+                return max(self._strength, self._face_strength_overrides[track_id])
+            return self._strength
+
+    def get_face_strengths(self) -> Dict[int, float]:
+        with self._lock:
+            return dict(self._face_strength_overrides)
+
+    @property
     def temporal_alpha(self) -> float:
         with self._lock:
             return self._temporal_alpha
@@ -534,14 +710,18 @@ class PerturbationApplier:
         self,
         perturbation: np.ndarray,
         input_color_space: str = "RGB",
+        is_bounded_01: Optional[bool] = None,
     ) -> None:
         """Hot-swap the active perturbation array safely from another thread."""
         normalized = normalize_perturbation_array(perturbation, input_color_space=input_color_space)
         prepared = self._prepare_perturbation(normalized)
+        bounded = _is_bounded_01_array(normalized) if is_bounded_01 is None else bool(is_bounded_01)
         with self._lock:
             self._perturbation_raw_bgr = normalized
             self._perturbation_bgr = prepared
+            self._is_bounded_01 = bounded
             self._prev_roi_states.clear()
+            self._logged_keys.clear()
 
     def reload_from_file(
         self,
@@ -549,12 +729,17 @@ class PerturbationApplier:
         input_color_space: str = "RGB",
     ) -> None:
         """Reload the perturbation tensor from disk safely."""
-        pert_bgr = load_perturbation(path, input_color_space=input_color_space)
+        p = Path(path)
+        pert_bgr = load_perturbation(p, input_color_space=input_color_space)
+        meta = _read_perturbation_meta(p)
         prepared = self._prepare_perturbation(pert_bgr)
         with self._lock:
             self._perturbation_raw_bgr = pert_bgr
             self._perturbation_bgr = prepared
+            self._is_bounded_01 = _is_bounded_01_array(pert_bgr, meta)
+            self._source_label = p.name
             self._prev_roi_states.clear()
+            self._logged_keys.clear()
 
     def _stabilize_roi_delta(
         self,
@@ -598,6 +783,9 @@ class PerturbationApplier:
         anti_flicker: bool,
         temporal_alpha: float,
         adaptive_blend: bool,
+        roi_strength: float = 1.0,
+        active_source_label: str = "array",
+        bounded_01: bool = False,
     ) -> None:
         x, y, w, h = bbox
         frame_h, frame_w = cloaked.shape[:2]
@@ -632,27 +820,60 @@ class PerturbationApplier:
                 feather_ratio=self.feather_ratio,
             )
         else:
-            cv2.resize(pert_bbox, (w, h), dst=delta, interpolation=cv2.INTER_LINEAR)
+            cv2.resize(pert_bbox, (w, h), dst=delta, interpolation=cv2.INTER_CUBIC)
 
         roi_slice = cloaked[y : y + h, x : x + w]
+        base_scale = 255.0 if bounded_01 else self.base_epsilon
+        delta *= base_scale
+
+        # Clamp the base perturbation to [-eps, +eps] BEFORE multiplying by strength
+        # so increasing strength from 0.5 -> 1.5 scales the applied delta proportionally.
+        base_cap: Optional[float] = (
+            max(float(np.max(np.abs(pert_raw))) * 255.0, 1.0) if bounded_01 else self.max_pixel_delta
+        )
         if adaptive_blend and w >= 4 and h >= 4:
             delta *= compute_adaptive_blend_weights(roi_slice)
+            if base_cap is not None:
+                roi_gray = cv2.cvtColor(roi_slice, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                highlight_excess = np.maximum(0.0, roi_gray - 215.0) / 40.0
+                local_cap = np.maximum(base_cap * 0.65, base_cap * (1.0 - 0.35 * highlight_excess))[:, :, None]
+                np.clip(delta, -local_cap, local_cap, out=delta)
+        elif base_cap is not None:
+            np.clip(delta, -base_cap, base_cap, out=delta)
 
-        delta *= scale
+        delta *= max(0.0, float(roi_strength))
+        hard_cap = base_cap
 
         if anti_flicker:
             self._stabilize_roi_delta(track_id, (x, y, w, h), delta, alpha=temporal_alpha)
+
+        if self._log_diagnostics:
+            diag_key = (
+                active_source_label,
+                tuple(pert_raw.shape),
+                round(float(roi_strength), 2),
+                round(float(scale), 2),
+                adaptive_blend,
+                hard_cap,
+            )
+            if self._logged_keys.get(track_id) != diag_key:
+                self._logged_keys[track_id] = diag_key
+                p_min = float(np.min(pert_raw))
+                p_max = float(np.max(pert_raw))
+                d_min = float(np.min(delta))
+                d_max = float(np.max(delta))
+                print(
+                    f"[PerturbationApplier] track={track_id} src={active_source_label} "
+                    f"roi={w}x{h} | loaded shape={tuple(pert_raw.shape)} dtype={pert_raw.dtype} "
+                    f"range=[{p_min:.4f}, {p_max:.4f}] | strength={roi_strength:.2f} "
+                    f"base_eps={self.base_epsilon:.2f} scale={scale:.2f} hard_cap={hard_cap} "
+                    f"adaptive={adaptive_blend} | pre_blend delta=[{d_min:.2f}, {d_max:.2f}] (px/255)"
+                )
 
         np.copyto(roi_f32, roi_slice)
         roi_f32 += delta
         np.clip(roi_f32, 0.0, 255.0, out=roi_f32)
         roi_slice[:] = roi_f32
-
-        if amplified_vis is not None:
-            delta *= self.amplification_gain
-            delta += 128.0
-            np.clip(delta, 0.0, 255.0, out=delta)
-            amplified_vis[y : y + h, x : x + w] = delta
 
     def apply(
         self,
@@ -676,6 +897,7 @@ class PerturbationApplier:
         regions: Sequence[FaceRegion],
         compute_amplified: bool = True,
         per_face_perturbations: Optional[Sequence[Optional[np.ndarray]]] = None,
+        per_face_strengths: Optional[Sequence[Optional[float]]] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         """Apply perturbation across all tracked ``FaceRegion`` instances in ``frame_bgr``."""
         with self._lock:
@@ -683,18 +905,26 @@ class PerturbationApplier:
             strength = self._strength
             pert_bbox_default = self._perturbation_bgr
             pert_raw_default = self._perturbation_raw_bgr
-            scale = self.base_epsilon * strength
+            default_bounded_01 = self._is_bounded_01
             anti_flicker = self._anti_flicker
             temporal_alpha = self._temporal_alpha
             adaptive_blend = self._adaptive_blend
+            auto_boost = self._auto_boost
+            face_strengths = dict(self._face_strength_overrides) if auto_boost else {}
+            max_boost = max(strength, min(self.max_strength, self._auto_boost_max_strength))
 
-        amplified_vis: Optional[np.ndarray] = (
-            np.zeros(frame_bgr.shape, dtype=np.uint8) if compute_amplified else None
+        has_override_strength = per_face_strengths is not None and any(
+            s is not None and s > 0.0 for s in per_face_strengths
         )
-
-        if not enabled or not regions or scale <= 0.0:
+        if not enabled:
             self.reset_temporal_state()
-            return frame_bgr.copy(), amplified_vis
+            amp_off = np.zeros(frame_bgr.shape, dtype=np.uint8) if compute_amplified else None
+            return frame_bgr.copy(), amp_off
+
+        if not regions or (strength <= 0.0 and not has_override_strength):
+            self.reset_temporal_state()
+            amp_neutral = np.full(frame_bgr.shape, 128, dtype=np.uint8) if compute_amplified else None
+            return frame_bgr.copy(), amp_neutral
 
         cloaked = frame_bgr.copy()
         active_ids: set[int] = set()
@@ -709,28 +939,60 @@ class PerturbationApplier:
             if override is not None:
                 pert_raw = normalize_perturbation_array(override, input_color_space="BGR")
                 pert_bbox = self._prepare_perturbation(pert_raw)
+                src_label = "live_generator"
+                bounded_01 = _is_bounded_01_array(pert_raw)
             else:
                 pert_raw = pert_raw_default
                 pert_bbox = pert_bbox_default
+                src_label = self._source_label
+                bounded_01 = default_bounded_01
+
+            if per_face_strengths is not None and idx < len(per_face_strengths) and per_face_strengths[idx] is not None:
+                roi_strength = self._clamp_strength(float(per_face_strengths[idx]))
+            elif auto_boost and region.track_id in face_strengths:
+                roi_strength = max(strength, min(max_boost, float(face_strengths[region.track_id])))
+            else:
+                roi_strength = strength
+
+            s_pos = max(0.0, roi_strength)
+            roi_scale = (255.0 * s_pos) if bounded_01 else (self.base_epsilon * s_pos)
+
+            if roi_scale <= 0.0:
+                continue
 
             self._apply_single_roi(
                 cloaked=cloaked,
-                amplified_vis=amplified_vis,
+                amplified_vis=None,
                 bbox=region.bbox,
                 landmarks=region.landmarks,
                 track_id=region.track_id,
                 pert_raw=pert_raw,
                 pert_bbox=pert_bbox,
-                scale=scale,
+                scale=roi_scale,
                 anti_flicker=anti_flicker,
                 temporal_alpha=temporal_alpha,
                 adaptive_blend=adaptive_blend,
+                roi_strength=roi_strength,
+                active_source_label=src_label,
+                bounded_01=bounded_01,
             )
 
-        if anti_flicker:
-            with self._lock:
+        with self._lock:
+            if anti_flicker:
                 stale = [tid for tid in self._prev_roi_states if tid not in active_ids]
                 for tid in stale:
                     del self._prev_roi_states[tid]
+            if self._face_strength_overrides:
+                stale_b = [tid for tid in self._face_strength_overrides if tid not in active_ids]
+                for tid in stale_b:
+                    del self._face_strength_overrides[tid]
+
+        if compute_amplified:
+            diff = cloaked.astype(np.float32) - frame_bgr.astype(np.float32)
+            amplified_vis: Optional[np.ndarray] = np.clip(
+                128.0 + diff * self.amplification_gain, 0.0, 255.0
+            ).astype(np.uint8)
+        else:
+            amplified_vis = None
 
         return cloaked, amplified_vis

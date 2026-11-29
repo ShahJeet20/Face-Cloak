@@ -274,6 +274,22 @@ class TestUploadCloaker(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 cloak_uploaded_photo(root / "missing.png", out_png, recognizer=rec)
 
+            # 3) Neural ONNX generator path (when exported model exists)
+            onnx_model = Path(__file__).resolve().parents[2] / "ml_core" / "output" / "p3_onnx_test" / "generator.onnx"
+            if onnx_model.is_file():
+                out_onnx = root / "cloaked_onnx.png"
+                res_onnx = cloak_uploaded_photo(
+                    in_png,
+                    out_onnx,
+                    perturbation_path=onnx_model,
+                    strength=1.30,
+                    detect_face=False,
+                    recognizer=rec,
+                )
+                self.assertTrue(out_onnx.is_file())
+                self.assertEqual(res_onnx.perturbation_source, str(onnx_model))
+                self.assertGreater(res_onnx.ssim, 0.90)
+
 
 class TestClipboardCloaker(unittest.TestCase):
     def test_clipboard_once_writes_dib_and_handles_edge_cases(self) -> None:

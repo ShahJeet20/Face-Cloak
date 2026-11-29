@@ -97,6 +97,7 @@ class MainWindow(QMainWindow):
         max_faces: int = 1,
         adaptive_blend: bool = True,
         async_capture: bool = True,
+        auto_boost: Optional[bool] = None,
         generator_path: Optional[str] = None,
     ):
         super().__init__()
@@ -107,6 +108,7 @@ class MainWindow(QMainWindow):
         self._max_faces = max(1, min(4, int(max_faces)))
         self._adaptive_blend = bool(adaptive_blend)
         self._async_capture = bool(async_capture)
+        self._auto_boost = bool(auto_boost) if auto_boost is not None else True
         self._perturbation_path = perturbation_path
         self._generator_path = generator_path
         self._latest_raw: Optional[np.ndarray] = None
@@ -154,6 +156,7 @@ class MainWindow(QMainWindow):
             initial_max_faces=self._max_faces,
             initial_adaptive_blend=self._adaptive_blend,
             initial_async_capture=self._async_capture,
+            initial_auto_boost=auto_boost,
             initial_source_path=active_source,
         )
         live_layout.addWidget(self._controls)
@@ -208,6 +211,7 @@ class MainWindow(QMainWindow):
             max_faces=self._max_faces,
             adaptive_blend=self._adaptive_blend,
             async_capture=self._async_capture,
+            auto_boost=self._auto_boost,
             generator_path=self._generator_path,
         )
         self._scorer_worker = ScorerWorker(
@@ -230,6 +234,7 @@ class MainWindow(QMainWindow):
         self._controls.max_faces_changed.connect(self._on_max_faces_changed)
         self._controls.adaptive_blend_changed.connect(self._on_adaptive_blend_changed)
         self._controls.async_capture_changed.connect(self._on_async_capture_changed)
+        self._controls.auto_boost_changed.connect(self._on_auto_boost_changed)
         self._controls.cloak_source_changed.connect(self._on_cloak_source_changed)
         self._upload_tab.status_message.connect(self._update_status)
         self._benchmark_tab.status_message.connect(self._update_status)
@@ -272,8 +277,13 @@ class MainWindow(QMainWindow):
 
         self._video_strip.update_frames(raw, amp, cloaked)
 
-        # Submit to scorer (throttled internally)
-        self._scorer_worker.submit_frame(raw, cloaked, self._cloak_enabled)
+        # Submit to scorer (throttled internally) with per-face track regions
+        track_ids = metrics.get("face_track_ids", ())
+        bboxes = metrics.get("face_bboxes", ())
+        face_regions = list(zip(track_ids, bboxes)) if (track_ids and bboxes) else None
+        self._scorer_worker.submit_frame(
+            raw, cloaked, self._cloak_enabled, face_regions=face_regions
+        )
 
         # Recording
         if self._recorder.recording:
@@ -291,6 +301,10 @@ class MainWindow(QMainWindow):
     def _on_score(self, data: dict) -> None:
         self._controls.update_scores(data)
         self._video_strip.update_similarity(data.get("cosine_similarity", 0.5))
+        if self._auto_boost:
+            per_face = data.get("per_face_similarities")
+            if per_face:
+                self._pipeline_worker.report_face_similarities(per_face)
 
     def _on_cloak_toggled(self, enabled: bool) -> None:
         self._cloak_enabled = enabled
@@ -327,6 +341,12 @@ class MainWindow(QMainWindow):
         self._refresh_backend_badge()
         self._update_status(f"Async capture {'ON' if enabled else 'OFF'}")
 
+    def _on_auto_boost_changed(self, enabled: bool) -> None:
+        self._auto_boost = bool(enabled)
+        self._pipeline_worker.set_auto_boost(self._auto_boost)
+        self._refresh_backend_badge()
+        self._update_status(f"Auto-boost unseen faces {'ON' if enabled else 'OFF'}")
+
     def _on_cloak_source_changed(self, path: str) -> None:
         self._pipeline_worker.set_cloak_source(path)
         if path.lower().endswith((".onnx", ".pt")):
@@ -352,6 +372,8 @@ class MainWindow(QMainWindow):
             parts.append("Async")
         if self._max_faces > 1:
             parts.append(f"{self._max_faces}xFaces")
+        if self._auto_boost:
+            parts.append("Auto-Boost")
 
         if self._generator_path:
             ext = Path(self._generator_path).suffix.lower()

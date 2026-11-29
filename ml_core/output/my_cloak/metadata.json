@@ -1,26 +1,37 @@
 {
-  "clean_cosine_similarity": 0.7480429410934448,
-  "cloaked_cosine_similarity": -0.8872637152671814,
-  "robust_cloaked_cosine_similarity": -0.8447489142417908,
-  "final_ssim": 0.604592502117157,
-  "final_lpips": 0.22512337565422058,
-  "eps": 0.06274509803921569,
-  "eps_255": 16.0,
-  "runtime_sec": 58.39019659999758,
+  "clean_cosine_similarity": 1.0,
+  "cloaked_cosine_similarity": -0.5259749889373779,
+  "robust_cloaked_cosine_similarity": -0.4600461423397064,
+  "final_ssim": 0.8820337653160095,
+  "final_lpips": 0.30527928471565247,
+  "eps": 0.055,
+  "eps_255": 14.025,
+  "runtime_sec": 52.27033960001427,
   "perturbation_shape": [
     160,
     160,
     3
   ],
   "perturbation_dtype": "float32",
-  "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
+  "scale_format": "bounded_01",
+  "scale_note": "Bounded L_inf delta in [-eps, +eps] for [0, 1] RGB space.",
+  "multi_identity_stats": {
+    "num_faces": 36,
+    "threshold": 0.6,
+    "mean_cloaked_similarity": -0.5259749881095357,
+    "max_cloaked_similarity": -0.25271543860435486,
+    "min_cloaked_similarity": -0.6743407249450684,
+    "max_robust_similarity": -0.23076343536376953,
+    "faces_below_threshold": 36,
+    "fraction_below_threshold": 1.0
+  },
   "config": {
-    "eps": 0.06274509803921569,
-    "steps": 100,
+    "eps": 0.055,
+    "steps": 80,
     "batch_size": 8,
     "lr": 0.005,
-    "perceptual_metric": "lpips",
-    "perceptual_weight": 0.5,
+    "perceptual_metric": "ssim",
+    "perceptual_weight": 1.2,
     "eot_samples": 1,
     "use_diff_jpeg": true,
     "jpeg_quality_range": [
@@ -28,7 +39,16 @@
       95
     ],
     "seed": 42,
-    "mode": "pgd"
+    "mode": "pgd",
+    "tv_weight": 0.25,
+    "adaptive_ensemble": false,
+    "target_weight": 1.0,
+    "export_onnx": false,
+    "universal_multi_identity": true,
+    "sim_threshold": 0.6,
+    "epochs": null,
+    "l2_weight": 0.0,
+    "onnx_output_path": null
   },
   "encoder": "FaceNet(vggface2)"
 }
