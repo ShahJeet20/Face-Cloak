@@ -60,9 +60,23 @@ class TestEoTAndDiffJPEG(unittest.TestCase):
         self.assertGreater(float(x.grad.abs().sum().item()), 0.0)
 
     def test_diff_jpeg_is_differentiable_and_approximates_identity_at_high_q(self) -> None:
-        torch.manual_seed(1)
         jpeg = DiffJPEG(fixed_quality=95)
-        x = torch.rand((2, 3, 160, 160), requires_grad=True)
+        # Use a smooth synthetic image: 4:2:0 chroma subsampling intentionally
+        # averages 2x2 chroma neighborhoods and does not preserve pixelwise white noise.
+        yy, xx = torch.meshgrid(
+            torch.linspace(0.0, 1.0, 160),
+            torch.linspace(0.0, 1.0, 160),
+            indexing="ij",
+        )
+        base = torch.stack(
+            [
+                0.5 + 0.4 * torch.sin(3.0 * xx) * torch.cos(2.0 * yy),
+                0.5 + 0.4 * torch.cos(2.0 * xx + yy),
+                0.5 + 0.4 * torch.sin(2.5 * yy),
+            ],
+            dim=0,
+        )
+        x = base.unsqueeze(0).repeat(2, 1, 1, 1).clone().detach().requires_grad_(True)
         out = jpeg(x)
 
         self.assertEqual(out.shape, (2, 3, 160, 160))
