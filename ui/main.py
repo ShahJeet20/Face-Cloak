@@ -120,6 +120,33 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Enable temporal anti-flicker stabilization (default: enabled).",
     )
     parser.add_argument(
+        "--max-faces",
+        type=int,
+        default=1,
+        dest="max_faces",
+        help="Maximum faces to track and cloak simultaneously (1-4, default: 1).",
+    )
+    parser.add_argument(
+        "--adaptive-blend",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        dest="adaptive_blend",
+        help="Enable skin/edge-weighted adaptive perturbation blending (default: enabled).",
+    )
+    parser.add_argument(
+        "--async-capture",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        dest="async_capture",
+        help="Enable threaded background camera frame capture (default: enabled).",
+    )
+    parser.add_argument(
+        "--generator",
+        metavar="PATH",
+        default=None,
+        help="Path to neural CloakGenerator (.onnx or .pt) for live inference.",
+    )
+    parser.add_argument(
         "--camera",
         metavar="INDEX",
         type=int,
@@ -163,10 +190,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
+    max_faces = max(1, min(4, int(args.max_faces)))
     pert_path, pert_source = resolve_perturbation_path(args.perturbation, _REPO_ROOT)
     print(
-        f"[FaceCloak] Mode={args.mode} | AntiFlicker={args.anti_flicker} "
+        f"[FaceCloak] Mode={args.mode} | MaxFaces={max_faces} | AntiFlicker={args.anti_flicker} "
+        f"| AdaptiveBlend={args.adaptive_blend} | AsyncCapture={args.async_capture} "
         f"| Mock={args.mock} | Perturbation={pert_path or 'None'} ({pert_source})"
+        + (f" | Generator={args.generator}" if args.generator else "")
     )
 
     app = QApplication(sys.argv)
@@ -191,6 +221,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         mode=args.mode,
         anti_flicker=args.anti_flicker,
         perturbation_source=pert_source,
+        max_faces=max_faces,
+        adaptive_blend=args.adaptive_blend,
+        async_capture=args.async_capture,
+        generator_path=args.generator,
     )
     window.show()
     return app.exec()

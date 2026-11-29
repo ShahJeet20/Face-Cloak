@@ -3,6 +3,7 @@
 from .src import (
     AdversarialOptimizer,
     ArcFaceWrapper,
+    CloakGenerator,
     DiffJPEG,
     EnrollmentCapturer,
     EnsembleFaceEncoder,
@@ -14,11 +15,15 @@ from .src import (
     OptimizationResult,
     PerturbationGenerator,
     cloak_image,
+    compute_total_variation_loss,
+    export_generator_onnx,
+    verify_generator_onnx,
 )
 
 __all__ = [
     "AdversarialOptimizer",
     "ArcFaceWrapper",
+    "CloakGenerator",
     "DiffJPEG",
     "EnrollmentCapturer",
     "EnsembleFaceEncoder",
@@ -30,4 +35,7 @@ __all__ = [
     "OptimizationResult",
     "PerturbationGenerator",
     "cloak_image",
+    "compute_total_variation_loss",
+    "export_generator_onnx",
+    "verify_generator_onnx",
 ]

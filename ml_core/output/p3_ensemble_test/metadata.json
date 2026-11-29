@@ -1,0 +1,50 @@
+{
+  "clean_cosine_similarity": 0.9932904243469238,
+  "cloaked_cosine_similarity": 0.7284011840820312,
+  "robust_cloaked_cosine_similarity": 0.7599602341651917,
+  "final_ssim": 0.9093973636627197,
+  "final_lpips": 0.08307304978370667,
+  "eps": 0.06274509803921569,
+  "eps_255": 16.0,
+  "runtime_sec": 18.60014670000237,
+  "perturbation_shape": [
+    160,
+    160,
+    3
+  ],
+  "perturbation_dtype": "float32",
+  "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
+  "model_metrics": {
+    "FaceNet(vggface2)": {
+      "clean_cosine_similarity": 0.9876999855041504,
+      "cloaked_cosine_similarity": 0.4579409658908844,
+      "robust_cloaked_cosine_similarity": 0.523077666759491
+    },
+    "ArcFace(fallback-surrogate)": {
+      "clean_cosine_similarity": 0.9988808631896973,
+      "cloaked_cosine_similarity": 0.9988613724708557,
+      "robust_cloaked_cosine_similarity": 0.9968428015708923
+    }
+  },
+  "config": {
+    "eps": 0.06274509803921569,
+    "steps": 30,
+    "batch_size": 8,
+    "lr": 0.005,
+    "perceptual_metric": "lpips",
+    "perceptual_weight": 0.5,
+    "eot_samples": 1,
+    "use_diff_jpeg": true,
+    "jpeg_quality_range": [
+      50,
+      95
+    ],
+    "seed": 42,
+    "mode": "pgd",
+    "tv_weight": 0.0,
+    "adaptive_ensemble": true,
+    "target_weight": 1.0,
+    "export_onnx": false
+  },
+  "encoder": "Ensemble(FaceNet(vggface2)+ArcFace(fallback-surrogate))"
+}

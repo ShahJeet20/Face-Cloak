@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
@@ -18,11 +21,13 @@ if str(ML_CORE_DIR) not in sys.path:
 
 from src.diff_jpeg import DiffJPEG  # noqa: E402
 from src.eot import EoTConfig, EoTPipeline  # noqa: E402
+from src.generator import CloakGenerator, export_generator_onnx, verify_generator_onnx  # noqa: E402
 from src.models import ArcFaceWrapper, EnsembleFaceEncoder, FaceNetWrapper  # noqa: E402
 from src.optimizer import (  # noqa: E402
     AdversarialOptimizer,
     OptimizationConfig,
     cloak_image,
+    compute_total_variation_loss,
 )
 
 
@@ -294,6 +299,234 @@ class TestPhase2EnsembleAndGenerator(unittest.TestCase):
             self.assertLessEqual(float(res_gen.perturbation_tensor.abs().max().item()), eps + 1e-6)
             self.assertTrue((out_dir / "perturbation.npy").exists())
             self.assertTrue((out_dir / "generator.pt").exists())
+
+
+class TestPhase3Features(unittest.TestCase):
+    def test_targeted_optimization_increases_target_similarity(self) -> None:
+        torch.manual_seed(11)
+        encoder = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1.0, 1.0, 160),
+            torch.linspace(-1.0, 1.0, 160),
+            indexing="ij",
+        )
+        # Enrolled images: warm top-left pattern
+        base_user = torch.clamp(
+            torch.stack(
+                [
+                    0.7 * (xx < 0).float() + 0.1,
+                    0.5 * (yy < 0).float() + 0.1,
+                    0.15 * torch.ones_like(xx),
+                ],
+                dim=0,
+            ),
+            0.0,
+            1.0,
+        )
+        images = torch.stack([torch.clamp(base_user + 0.02 * k, 0.0, 1.0) for k in range(4)], dim=0)
+        # Distinct decoy target: cool bottom-right pattern
+        target_decoy = torch.clamp(
+            torch.stack(
+                [
+                    0.15 * torch.ones_like(xx),
+                    0.6 * (yy > 0).float() + 0.1,
+                    0.8 * (xx > 0).float() + 0.1,
+                ],
+                dim=0,
+            ).unsqueeze(0),
+            0.0,
+            1.0,
+        )
+
+        identity_eot = EoTPipeline(
+            EoTConfig(
+                brightness_jitter=0.0,
+                contrast_jitter=0.0,
+                max_rotation_deg=0.0,
+                scale_range=(1.0, 1.0),
+                max_translate=0.0,
+                blur_prob=0.0,
+                max_noise_std=0.0,
+            )
+        )
+        cfg = OptimizationConfig(
+            eps=16.0 / 255.0,
+            steps=25,
+            batch_size=4,
+            lr=0.015,
+            perceptual_metric="ssim",
+            perceptual_weight=0.05,
+            use_diff_jpeg=False,
+            target_weight=2.0,
+            seed=11,
+        )
+        dummy_lpips = lambda a, b: (a - b).abs().mean(dim=(1, 2, 3))
+        opt = AdversarialOptimizer(
+            encoder=encoder,
+            config=cfg,
+            eot=identity_eot,
+            diff_jpeg=None,
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            res = opt.optimize(
+                images,
+                output_dir=Path(tmpdir),
+                show_progress=False,
+                eval_lpips=True,
+                target_image_01=target_decoy,
+            )
+            self.assertIsNotNone(res.target_clean_sim)
+            self.assertIsNotNone(res.target_cloaked_sim)
+            self.assertGreater(res.target_cloaked_sim, res.target_clean_sim)
+            self.assertLess(res.cloaked_cosine_similarity, res.clean_cosine_similarity)
+            meta = json.loads((Path(tmpdir) / "metadata.json").read_text(encoding="utf-8"))
+            self.assertIn("target_clean_sim", meta)
+            self.assertIn("target_cloaked_sim", meta)
+
+    def test_tv_regularization_gradients_and_lower_roughness(self) -> None:
+        torch.manual_seed(3)
+        eps = 16.0 / 255.0
+
+        # Direct gradient & checkerboard vs smooth check
+        delta = (torch.rand((1, 3, 32, 32)) * 2.0 - 1.0) * eps
+        delta.requires_grad_(True)
+        tv = compute_total_variation_loss(delta, eps=eps)
+        tv.backward()
+        self.assertIsNotNone(delta.grad)
+        self.assertTrue(torch.isfinite(delta.grad).all())
+        self.assertGreater(float(delta.grad.abs().sum().item()), 0.0)
+
+        yy, xx = torch.meshgrid(torch.arange(32), torch.arange(32), indexing="ij")
+        checker = (((yy + xx) % 2) * 2.0 - 1.0).float().view(1, 1, 32, 32).repeat(1, 3, 1, 1) * eps
+        smooth = torch.ones_like(checker) * (0.5 * eps)
+        self.assertGreater(
+            float(compute_total_variation_loss(checker, eps=eps).item()),
+            float(compute_total_variation_loss(smooth, eps=eps).item()) * 10.0,
+        )
+
+        # Optimizer TV penalty lowers spatial roughness
+        encoder = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        images = torch.rand((4, 3, 160, 160))
+        dummy_lpips = lambda a, b: (a - b).abs().mean(dim=(1, 2, 3))
+        identity_eot = EoTPipeline(
+            EoTConfig(
+                brightness_jitter=0.0,
+                contrast_jitter=0.0,
+                max_rotation_deg=0.0,
+                scale_range=(1.0, 1.0),
+                max_translate=0.0,
+                blur_prob=0.0,
+                max_noise_std=0.0,
+            )
+        )
+        res_no_tv = AdversarialOptimizer(
+            encoder=encoder,
+            config=OptimizationConfig(
+                eps=eps, steps=15, batch_size=4, lr=0.01, perceptual_metric="ssim",
+                perceptual_weight=0.1, use_diff_jpeg=False, tv_weight=0.0, seed=5,
+            ),
+            eot=identity_eot,
+            diff_jpeg=None,
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        ).optimize(images, show_progress=False, eval_lpips=False)
+
+        res_tv = AdversarialOptimizer(
+            encoder=encoder,
+            config=OptimizationConfig(
+                eps=eps, steps=15, batch_size=4, lr=0.01, perceptual_metric="ssim",
+                perceptual_weight=0.1, use_diff_jpeg=False, tv_weight=0.2, seed=5,
+            ),
+            eot=identity_eot,
+            diff_jpeg=None,
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        ).optimize(images, show_progress=False, eval_lpips=False)
+
+        tv_before = float(compute_total_variation_loss(res_no_tv.perturbation_tensor, eps=eps).item())
+        tv_after = float(compute_total_variation_loss(res_tv.perturbation_tensor, eps=eps).item())
+        self.assertLess(tv_after, tv_before)
+
+    def test_adaptive_ensemble_and_onnx_export_verification(self) -> None:
+        torch.manual_seed(9)
+        facenet = FaceNetWrapper(backbone=_DummyBackbone(), device=torch.device("cpu"))
+        arcface = ArcFaceWrapper(device=torch.device("cpu"), allow_fallback=True)
+        ensemble = EnsembleFaceEncoder([facenet, arcface])
+        yy, xx = torch.meshgrid(
+            torch.linspace(-1.0, 1.0, 160),
+            torch.linspace(-1.0, 1.0, 160),
+            indexing="ij",
+        )
+        images = torch.clamp(
+            torch.stack([torch.sin(2.0 * xx + k) * 0.4 + 0.5 for k in range(3)], dim=0).unsqueeze(0).repeat(4, 1, 1, 1),
+            0.0,
+            1.0,
+        )
+        dummy_lpips = lambda a, b: (a - b).abs().mean(dim=(1, 2, 3))
+
+        res = AdversarialOptimizer(
+            encoder=ensemble,
+            config=OptimizationConfig(
+                eps=16.0 / 255.0,
+                steps=12,
+                batch_size=4,
+                lr=0.01,
+                perceptual_metric="ssim",
+                perceptual_weight=0.1,
+                use_diff_jpeg=False,
+                adaptive_ensemble=True,
+                seed=9,
+            ),
+            device=torch.device("cpu"),
+            lpips_fn=dummy_lpips,
+        ).optimize(images, show_progress=False, eval_lpips=False)
+        self.assertLess(res.loss_history[-1], res.loss_history[0])
+
+        gen = CloakGenerator(eps=16.0 / 255.0).eval()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            onnx_path = Path(tmpdir) / "generator.onnx"
+            if importlib.util.find_spec("onnx") is not None:
+                out = export_generator_onnx(gen, onnx_path, opset_version=17)
+                self.assertTrue(out.is_file())
+                self.assertGreater(out.stat().st_size, 0)
+                ver = verify_generator_onnx(gen, out, num_benchmark_runs=3)
+                self.assertGreater(ver["torch_cpu_latency_ms"], 0.0)
+                if importlib.util.find_spec("onnxruntime") is not None:
+                    self.assertTrue(ver["parity_passed"])
+            else:
+                with self.assertRaises(ImportError):
+                    export_generator_onnx(gen, onnx_path, opset_version=17)
+
+                def _fake_export(_m, _x, f_path, **_kwargs):
+                    Path(f_path).write_bytes(b"ONNX_MOCK")
+
+                with mock.patch("torch.onnx.export", side_effect=_fake_export) as mock_exp:
+                    out = export_generator_onnx(gen, onnx_path, opset_version=17)
+                    self.assertTrue(out.is_file())
+                    self.assertEqual(mock_exp.call_args.kwargs["opset_version"], 17)
+                    self.assertEqual(
+                        mock_exp.call_args.kwargs["dynamic_axes"]["input"], {0: "batch_size"}
+                    )
+
+                class _FakeOrtSession:
+                    def __init__(self, *_a, **_kw):
+                        pass
+
+                    def get_inputs(self):
+                        return [SimpleNamespace(name="input")]
+
+                    def run(self, _out, feed):
+                        with torch.no_grad():
+                            return [gen(torch.from_numpy(feed["input"])).numpy()]
+
+                fake_ort = SimpleNamespace(InferenceSession=_FakeOrtSession)
+                with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                    ver = verify_generator_onnx(gen, out, num_benchmark_runs=3)
+                    self.assertTrue(ver["onnxruntime_available"])
+                    self.assertTrue(ver["parity_passed"])
+                    self.assertGreaterEqual(ver["onnx_cpu_latency_ms"], 0.0)
 
 
 if __name__ == "__main__":

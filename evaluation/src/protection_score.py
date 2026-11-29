@@ -214,3 +214,34 @@ class ProtectionScorer:
             face_detected=bool(cloak_det or face_bbox is not None),
             ssim=ssim_val,
         )
+
+    def score_multi_face(
+        self,
+        cloaked_frame_bgr: np.ndarray,
+        clean_frame_bgr: np.ndarray,
+        face_bboxes: Optional[list[BBox]] = None,
+        detect_face: bool = True,
+        compute_ssim_score: bool = True,
+    ) -> list[ProtectionScoreResult]:
+        """Score one or more faces in a frame without crashing on 0, 1, or N faces."""
+        if face_bboxes:
+            return [
+                self.score(
+                    cloaked_frame_bgr,
+                    clean_frame_bgr=clean_frame_bgr,
+                    face_bbox=bbox,
+                    detect_face=False,
+                    compute_ssim_score=compute_ssim_score,
+                )
+                for bbox in face_bboxes
+            ]
+
+        return [
+            self.score(
+                cloaked_frame_bgr,
+                clean_frame_bgr=clean_frame_bgr,
+                face_bbox=None,
+                detect_face=detect_face,
+                compute_ssim_score=compute_ssim_score,
+            )
+        ]

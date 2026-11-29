@@ -11,17 +11,21 @@ Right-sidebar control widgets for the FaceCloak dashboard:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -333,7 +337,7 @@ class TelemetryStrip(QWidget):
 
         layout.addLayout(grid)
 
-        # VCam status
+        # VCam + Active Faces status row
         vcam_row = QHBoxLayout()
         self._vcam_dot = QLabel("●")
         self._vcam_dot.setStyleSheet("color: #616161; font-size: 14px;")
@@ -342,6 +346,9 @@ class TelemetryStrip(QWidget):
         vcam_row.addWidget(self._vcam_dot)
         vcam_row.addWidget(vcam_lbl)
         vcam_row.addStretch()
+        self._faces_label = QLabel("Faces: 0")
+        self._faces_label.setStyleSheet("color: #d0d0d0; font-size: 11px; font-weight: bold;")
+        vcam_row.addWidget(self._faces_label)
         layout.addLayout(vcam_row)
 
     def update_telemetry(
@@ -351,6 +358,7 @@ class TelemetryStrip(QWidget):
         app_ms: float = 0.0,
         total_ms: float = 0.0,
         vcam_active: bool = False,
+        face_count: int = 0,
     ) -> None:
         self._fields["fps"].setText(f"{fps:.1f}")
         self._fields["det"].setText(f"{det_ms:.1f}ms")
@@ -358,6 +366,22 @@ class TelemetryStrip(QWidget):
         self._fields["total"].setText(f"{total_ms:.1f}ms")
         color = "#00e676" if vcam_active else "#616161"
         self._vcam_dot.setStyleSheet(f"color: {color}; font-size: 14px;")
+        self._faces_label.setText(f"Faces: {int(face_count)}")
+
+
+def _discover_cloak_sources() -> list[tuple[str, str]]:
+    """Find local perturbation (.npy) and generator (.onnx/.pt) profiles in ml_core/output."""
+    repo_root = Path(__file__).resolve().parents[2]
+    output_dir = repo_root / "ml_core" / "output"
+    found: list[tuple[str, str]] = []
+    if not output_dir.is_dir():
+        return found
+    for ext, tag in ((".npy", "PGD"), (".onnx", "ONNX"), (".pt", "PyTorch")):
+        for p in sorted(output_dir.rglob(f"*{ext}")):
+            if p.name in ("perturbation.npy", "generator.onnx", "generator.pt"):
+                rel = f"{p.parent.name}/{p.name} ({tag})"
+                found.append((rel, str(p)))
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -365,19 +389,27 @@ class TelemetryStrip(QWidget):
 # ---------------------------------------------------------------------------
 
 class ControlPanel(QWidget):
-    """280px fixed-width right sidebar composing all controls."""
+    """290px fixed-width right sidebar composing all controls."""
 
     # Re-emit from children for external wiring convenience
     cloak_toggled = Signal(bool)
     strength_changed = Signal(float)
     mode_changed = Signal(str)
     anti_flicker_changed = Signal(bool)
+    max_faces_changed = Signal(int)
+    adaptive_blend_changed = Signal(bool)
+    async_capture_changed = Signal(bool)
+    cloak_source_changed = Signal(str)
 
     def __init__(
         self,
         initial_mode: str = "mesh",
         initial_anti_flicker: bool = True,
         perturbation_label: str = "Mock / Synthetic",
+        initial_max_faces: int = 1,
+        initial_adaptive_blend: bool = True,
+        initial_async_capture: bool = True,
+        initial_source_path: str | None = None,
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -385,8 +417,8 @@ class ControlPanel(QWidget):
         self.setStyleSheet("ControlPanel { background-color: #1e1e1e; }")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 16, 12, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
 
         # Header
         header = QLabel("FaceCloak")
@@ -406,7 +438,7 @@ class ControlPanel(QWidget):
         self.strength_slider.strength_changed.connect(self.strength_changed)
         layout.addWidget(self.strength_slider)
 
-        # Phase 2: Tracking Mode (Mesh / BBox) + Anti-Flicker
+        # Phase 2 & 3: Tracking Mode (Mesh / BBox) + Max Faces
         mode_row = QHBoxLayout()
         mode_lbl = QLabel("Mode")
         mode_lbl.setStyleSheet(_LABEL_STYLE)
@@ -416,23 +448,89 @@ class ControlPanel(QWidget):
         idx = self.mode_combo.findData(initial_mode)
         if idx >= 0:
             self.mode_combo.setCurrentIndex(idx)
-        self.mode_combo.setStyleSheet(
+        combo_style = (
             "QComboBox { background-color: #2a2a2a; color: #f0f0f0; border: 1px solid #3a3a3a; "
-            "border-radius: 5px; padding: 4px 8px; font-size: 11px; }"
+            "border-radius: 5px; padding: 3px 6px; font-size: 11px; }"
             "QComboBox::drop-down { border: none; }"
         )
+        self.mode_combo.setStyleSheet(combo_style)
         self.mode_combo.currentIndexChanged.connect(
             lambda _i: self.mode_changed.emit(str(self.mode_combo.currentData()))
         )
         mode_row.addWidget(mode_lbl)
         mode_row.addWidget(self.mode_combo, 1)
+
+        faces_lbl = QLabel("Faces")
+        faces_lbl.setStyleSheet(_LABEL_STYLE)
+        self.max_faces_spin = QSpinBox()
+        self.max_faces_spin.setRange(1, 4)
+        self.max_faces_spin.setValue(max(1, min(4, int(initial_max_faces))))
+        self.max_faces_spin.setFixedWidth(48)
+        self.max_faces_spin.setStyleSheet(
+            "QSpinBox { background-color: #2a2a2a; color: #f0f0f0; border: 1px solid #3a3a3a; "
+            "border-radius: 5px; padding: 2px 4px; font-size: 11px; }"
+        )
+        self.max_faces_spin.valueChanged.connect(self.max_faces_changed)
+        mode_row.addWidget(faces_lbl)
+        mode_row.addWidget(self.max_faces_spin)
         layout.addLayout(mode_row)
 
+        # Phase 3 checkboxes: Anti-Flicker, Adaptive Blend, Threaded Capture
         self.anti_flicker_cb = QCheckBox("Anti-Flicker Stabilization")
         self.anti_flicker_cb.setChecked(bool(initial_anti_flicker))
         self.anti_flicker_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
         self.anti_flicker_cb.toggled.connect(self.anti_flicker_changed)
         layout.addWidget(self.anti_flicker_cb)
+
+        p3_cb_row = QHBoxLayout()
+        self.adaptive_blend_cb = QCheckBox("Adaptive Blend")
+        self.adaptive_blend_cb.setChecked(bool(initial_adaptive_blend))
+        self.adaptive_blend_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
+        self.adaptive_blend_cb.toggled.connect(self.adaptive_blend_changed)
+
+        self.async_capture_cb = QCheckBox("Async Capture")
+        self.async_capture_cb.setChecked(bool(initial_async_capture))
+        self.async_capture_cb.setStyleSheet("color: #d0d0d0; font-size: 11px;")
+        self.async_capture_cb.toggled.connect(self.async_capture_changed)
+        p3_cb_row.addWidget(self.adaptive_blend_cb)
+        p3_cb_row.addWidget(self.async_capture_cb)
+        layout.addLayout(p3_cb_row)
+
+        # Cloak Source / Profile selector
+        src_row = QHBoxLayout()
+        src_lbl = QLabel("Source")
+        src_lbl.setStyleSheet(_LABEL_STYLE)
+        self.cloak_source_combo = QComboBox()
+        self.cloak_source_combo.setStyleSheet(combo_style)
+        for label_text, path_str in _discover_cloak_sources():
+            self.cloak_source_combo.addItem(label_text, path_str)
+        if initial_source_path:
+            existing_idx = self.cloak_source_combo.findData(str(initial_source_path))
+            if existing_idx < 0:
+                self.cloak_source_combo.insertItem(
+                    0, Path(initial_source_path).name, str(initial_source_path)
+                )
+                self.cloak_source_combo.setCurrentIndex(0)
+            else:
+                self.cloak_source_combo.setCurrentIndex(existing_idx)
+        elif self.cloak_source_combo.count() == 0:
+            self.cloak_source_combo.addItem("Synthetic / Mock", "")
+
+        self.cloak_source_combo.currentIndexChanged.connect(self._on_source_combo_changed)
+
+        self.browse_source_btn = QPushButton("...")
+        self.browse_source_btn.setFixedWidth(28)
+        self.browse_source_btn.setToolTip("Browse perturbation.npy or generator.onnx/.pt")
+        self.browse_source_btn.setStyleSheet(
+            "QPushButton { background-color: #2a2a2a; color: #f0f0f0; border: 1px solid #3a3a3a; "
+            "border-radius: 5px; padding: 3px; font-size: 11px; }"
+            "QPushButton:hover { border-color: #00e676; }"
+        )
+        self.browse_source_btn.clicked.connect(self._on_browse_source_clicked)
+        src_row.addWidget(src_lbl)
+        src_row.addWidget(self.cloak_source_combo, 1)
+        src_row.addWidget(self.browse_source_btn)
+        layout.addLayout(src_row)
 
         self.pert_status_label = QLabel(f"Cloak: {perturbation_label}")
         self.pert_status_label.setStyleSheet("color: #9e9e9e; font-size: 10px;")
@@ -457,13 +555,43 @@ class ControlPanel(QWidget):
         self.telemetry = TelemetryStrip()
         layout.addWidget(self.telemetry)
 
-        # Record hint
-        hint = QLabel("R — Toggle Recording")
-        hint.setStyleSheet("color: #424242; font-size: 10px;")
+        # Shortcuts hint
+        hint = QLabel("Space — Toggle  |  R — Rec  |  F11 — Fullscreen")
+        hint.setStyleSheet("color: #555555; font-size: 10px;")
         hint.setAlignment(Qt.AlignCenter)
         layout.addWidget(hint)
 
         layout.addStretch()
+
+    def _on_source_combo_changed(self, _idx: int) -> None:
+        data = str(self.cloak_source_combo.currentData() or "")
+        if data:
+            self.pert_status_label.setText(f"Cloak: {Path(data).name}")
+            self.cloak_source_changed.emit(data)
+
+    def _on_browse_source_clicked(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Cloak Profile (.npy, .onnx, .pt)",
+            "",
+            "Cloak Profiles (*.npy *.onnx *.pt)",
+        )
+        if path:
+            self.set_cloak_source(path, emit=True)
+
+    def set_cloak_source(self, path: str, emit: bool = False) -> None:
+        """Select or insert a perturbation/generator profile path cleanly."""
+        idx = self.cloak_source_combo.findData(path)
+        self.cloak_source_combo.blockSignals(True)
+        if idx < 0:
+            self.cloak_source_combo.insertItem(0, f"{Path(path).parent.name}/{Path(path).name}", path)
+            self.cloak_source_combo.setCurrentIndex(0)
+        else:
+            self.cloak_source_combo.setCurrentIndex(idx)
+        self.cloak_source_combo.blockSignals(False)
+        self.pert_status_label.setText(f"Cloak: {Path(path).name}")
+        if emit:
+            self.cloak_source_changed.emit(path)
 
     # ------------------------------------------------------------------
     # Convenience update methods
@@ -483,4 +611,5 @@ class ControlPanel(QWidget):
             app_ms=metrics.get("app_ms", 0.0),
             total_ms=metrics.get("total_ms", 0.0),
             vcam_active=vcam_active,
+            face_count=metrics.get("face_count", 0),
         )

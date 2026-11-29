@@ -15,6 +15,7 @@ import torch
 from src.clipboard_cloaker import cloak_clipboard_once, watch_clipboard
 from src.protection_score import compute_ssim, map_similarity_to_protection
 from src.recognizer import IMAGE_EXTENSIONS, VictimRecognizer, resolve_device
+from src.report_generator import compute_optional_lpips, generate_evaluation_report
 from src.robustness import RobustnessEvaluator
 from src.upload_cloaker import cloak_uploaded_photo
 
@@ -215,6 +216,91 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             f"(match={res.arcface_match}, threshold={res.arcface_threshold:.2f})"
         )
     print(f"  SSIM:                {ssim_val:.4f}")
+
+    recognizers = tuple(getattr(args, "recognizers", ("facenet",)))
+    transfer_dicts = [
+        r.to_dict()
+        for r in recognizer.evaluate_transferability(
+            c_img, k_img, recognizers=recognizers, detect_face=detect_face
+        )
+    ]
+    if len(recognizers) > 1 or any(t["recognizer"] != "FaceNet" for t in transfer_dicts):
+        print("\nCross-Model Transferability:")
+        for t in transfer_dicts:
+            print(
+                f"  - {t['recognizer']:<12} status={t['status']} | clean={t['clean_similarity']} | "
+                f"cloaked={t['cloaked_similarity']} | protection={t['protection_score']}"
+            )
+
+    target_dict = None
+    if getattr(args, "target_image", None) is not None:
+        t_img = cv2.imread(str(args.target_image))
+        if t_img is None:
+            raise FileNotFoundError(f"Failed to read --target-image: {args.target_image}")
+        t_res = recognizer.evaluate_targeted(c_img, k_img, t_img, detect_face=detect_face)
+        target_dict = t_res.to_dict()
+        print("\nTargeted Identity Evaluation:")
+        print(
+            f"  Source Evasion:      {t_res.source_clean_similarity} -> "
+            f"{t_res.source_cloaked_similarity} (drop={t_res.source_evasion_drop})"
+        )
+        print(
+            f"  Target Alignment:    {t_res.target_clean_similarity} -> "
+            f"{t_res.target_cloaked_similarity} (gain={t_res.target_alignment_gain})"
+        )
+
+    if getattr(args, "stress_test", False):
+        evaluator = RobustnessEvaluator(recognizer=recognizer)
+        t_img_arg = (
+            cv2.imread(str(args.target_image))
+            if getattr(args, "target_image", None) is not None
+            else None
+        )
+        df, summary, csv_p, json_p, plot_p = evaluator.run_stress_test(
+            c_img,
+            k_img,
+            output_dir=args.output_dir,
+            detect_face=detect_face,
+            recognizers=recognizers,
+            target_bgr=t_img_arg,
+        )
+        print("\nStress-Test Breakdown:")
+        print(df[["degradation", "cosine_similarity", "protection_score", "ssim", "is_protected"]].to_string(index=False))
+        print(f"Saved CSV:   {csv_p}")
+        print(f"Saved JSON:  {json_p}")
+        print(f"Saved Chart: {plot_p}")
+        if getattr(args, "report", False):
+            md_p, html_p = generate_evaluation_report(
+                args.output_dir,
+                summary,
+                stress_df=df,
+                transfer_results=summary.get("transferability"),
+                targeted_result=summary.get("targeted"),
+                chart_path=plot_p,
+            )
+            print(f"Saved Report: {md_p} (+ {html_p})")
+    elif getattr(args, "report", False):
+        summary = {
+            "clean_cosine_similarity": 1.0,
+            "cloaked_cosine_similarity": res.facenet_similarity,
+            "protection_score": (
+                map_similarity_to_protection(res.facenet_similarity, recognizer.facenet_threshold)
+                if res.facenet_similarity is not None
+                else None
+            ),
+            "ssim": ssim_val,
+            "lpips": compute_optional_lpips(c_img, k_img),
+            "stress_test_survival_rate": None,
+            "threshold": recognizer.facenet_threshold,
+        }
+        md_p, html_p = generate_evaluation_report(
+            args.output_dir,
+            summary,
+            transfer_results=transfer_dicts,
+            targeted_result=target_dict,
+        )
+        print(f"Saved Report: {md_p} (+ {html_p})")
+
     return 0
 
 
@@ -361,11 +447,108 @@ def _cmd_clipboard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_stress_test(args: argparse.Namespace) -> int:
+    device = resolve_device(args.device)
+    recognizers = tuple(args.recognizers)
+    need_arcface = (not args.no_arcface) or ("arcface" in recognizers)
+    recognizer = VictimRecognizer(
+        facenet_threshold=args.facenet_threshold,
+        arcface_threshold=args.arcface_threshold,
+        enable_arcface=need_arcface,
+        device=device,
+    )
+
+    if args.synthetic:
+        clean_bgr, cloaked_bgr = _generate_synthetic_face_pairs(recognizer, count=1)[0]
+        detect_face = False
+    else:
+        if args.clean is None or not args.clean.is_file():
+            raise FileNotFoundError("Provide a valid '--clean' image (or pass '--synthetic').")
+        clean_bgr = cv2.imread(str(args.clean))
+        if clean_bgr is None:
+            raise RuntimeError(f"Failed to read --clean image: {args.clean}")
+        if args.cloaked is not None:
+            if not args.cloaked.is_file():
+                raise FileNotFoundError(f"Cloaked image not found: {args.cloaked}")
+            cloaked_bgr = cv2.imread(str(args.cloaked))
+            if cloaked_bgr is None:
+                raise RuntimeError(f"Failed to read --cloaked image: {args.cloaked}")
+        elif args.perturbation is not None:
+            cloaked_bgr = _apply_perturbation_fallback(
+                clean_bgr, args.perturbation, strength=args.strength
+            )
+        else:
+            raise ValueError("Provide '--cloaked', '--perturbation', or '--synthetic'.")
+        detect_face = not args.no_align
+
+    target_bgr = None
+    if args.target_image is not None:
+        if not args.target_image.is_file():
+            raise FileNotFoundError(f"Target image not found: {args.target_image}")
+        target_bgr = cv2.imread(str(args.target_image))
+        if target_bgr is None:
+            raise RuntimeError(f"Failed to read --target-image: {args.target_image}")
+
+    evaluator = RobustnessEvaluator(recognizer=recognizer)
+    df, summary, csv_p, json_p, plot_p = evaluator.run_stress_test(
+        clean_bgr=clean_bgr,
+        cloaked_bgr=cloaked_bgr,
+        output_dir=args.output_dir,
+        detect_face=detect_face,
+        recognizers=recognizers,
+        target_bgr=target_bgr,
+    )
+
+    print("Platform Degradation Stress-Test Summary:")
+    print(
+        df[["degradation", "cosine_similarity", "protection_score", "ssim", "is_protected"]].to_string(
+            index=False
+        )
+    )
+    print(f"\nStress-Test Survival Rate: {summary['stress_test_survival_rate']:.1f}%")
+
+    if summary.get("transferability"):
+        print("\nCross-Model Transferability:")
+        for t in summary["transferability"]:
+            print(
+                f"  - {t['recognizer']:<12} status={t['status']} | clean={t['clean_similarity']} | "
+                f"cloaked={t['cloaked_similarity']} | protection={t['protection_score']}"
+            )
+
+    if summary.get("targeted"):
+        tg = summary["targeted"]
+        print("\nTargeted Identity Evaluation:")
+        print(
+            f"  Source Evasion:   {tg['source_clean_similarity']} -> "
+            f"{tg['source_cloaked_similarity']} (drop={tg['source_evasion_drop']})"
+        )
+        print(
+            f"  Target Alignment: {tg['target_clean_similarity']} -> "
+            f"{tg['target_cloaked_similarity']} (gain={tg['target_alignment_gain']})"
+        )
+
+    print(f"\nSaved CSV:   {csv_p}")
+    print(f"Saved JSON:  {json_p}")
+    print(f"Saved Chart: {plot_p}")
+
+    if args.report:
+        md_p, html_p = generate_evaluation_report(
+            args.output_dir,
+            summary,
+            stress_df=df,
+            transfer_results=summary.get("transferability"),
+            targeted_result=summary.get("targeted"),
+            chart_path=plot_p,
+        )
+        print(f"Saved Report: {md_p} (+ {html_p})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Face-Cloak Evaluation CLI "
-            "(compare, robustness, roundtrip, cloak-photo, clipboard)."
+            "(compare, robustness, roundtrip, cloak-photo, clipboard, stress-test)."
         )
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -381,6 +564,17 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_p = sub.add_parser("compare", help="Compare clean vs. cloaked image or folder pairs.")
     cmp_p.add_argument("--clean", type=Path, required=True, help="Clean image or directory")
     cmp_p.add_argument("--cloaked", type=Path, required=True, help="Cloaked image or directory")
+    cmp_p.add_argument(
+        "--recognizers",
+        nargs="+",
+        choices=("facenet", "arcface", "onnx_arcface"),
+        default=["facenet"],
+        help="Recognizers for transferability benchmark (default: facenet)",
+    )
+    cmp_p.add_argument("--target-image", type=Path, default=None, help="Optional decoy target image")
+    cmp_p.add_argument("--stress-test", action="store_true", help="Run platform degradation stress-test")
+    cmp_p.add_argument("--report", action="store_true", help="Generate evaluation_report.md/.html")
+    cmp_p.add_argument("--output-dir", type=Path, default=EVAL_DIR / "results" / "stress_test")
     _add_common_flags(cmp_p)
 
     # --- robustness ---
@@ -460,6 +654,34 @@ def build_parser() -> argparse.ArgumentParser:
     cb_p.add_argument("--poll-interval", type=float, default=0.75)
     _add_common_flags(cb_p)
 
+    # --- stress-test ---
+    st_p = sub.add_parser(
+        "stress-test",
+        help="Run JPEG, resize, blur, and lighting stress-test with dark-theme chart & report.",
+    )
+    st_p.add_argument("--clean", type=Path, default=None, help="Clean original photo")
+    st_p.add_argument("--cloaked", type=Path, default=None, help="Cloaked photo to stress-test")
+    st_p.add_argument(
+        "--perturbation",
+        "-p",
+        type=Path,
+        default=None,
+        help="Optional perturbation.npy to cloak --clean automatically",
+    )
+    st_p.add_argument("--strength", type=float, default=1.0)
+    st_p.add_argument("--target-image", type=Path, default=None, help="Optional decoy target photo")
+    st_p.add_argument(
+        "--recognizers",
+        nargs="+",
+        choices=("facenet", "arcface", "onnx_arcface"),
+        default=["facenet"],
+        help="Recognizers to benchmark for transferability (default: facenet)",
+    )
+    st_p.add_argument("--output-dir", type=Path, default=EVAL_DIR / "results" / "stress_test")
+    st_p.add_argument("--report", action="store_true", help="Generate evaluation_report.md/.html")
+    st_p.add_argument("--synthetic", action="store_true", help="Run offline synthetic stress-test")
+    _add_common_flags(st_p)
+
     return parser
 
 
@@ -478,6 +700,8 @@ def main() -> int:
             return _cmd_cloak_photo(args)
         if args.command == "clipboard":
             return _cmd_clipboard(args)
+        if args.command == "stress-test":
+            return _cmd_stress_test(args)
     except KeyboardInterrupt:
         print("\nInterrupted by user.")
         return 130

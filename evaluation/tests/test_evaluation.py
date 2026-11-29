@@ -25,6 +25,7 @@ from src.protection_score import (  # noqa: E402
     map_similarity_to_protection,
 )
 from src.recognizer import FaceNetBackend, VictimRecognizer  # noqa: E402
+from src.report_generator import generate_evaluation_report  # noqa: E402
 from src.robustness import RobustnessConfig, RobustnessEvaluator  # noqa: E402
 from src.upload_cloaker import cloak_uploaded_photo  # noqa: E402
 
@@ -337,6 +338,95 @@ class TestClipboardCloaker(unittest.TestCase):
                 verbose=False,
             )
         self.assertEqual(count, 1)
+
+
+class TestPhase3StressTransferTargetedAndReport(unittest.TestCase):
+    def test_stress_test_produces_metrics_csv_json_and_dark_chart(self) -> None:
+        rec = _make_recognizer()
+        evaluator = RobustnessEvaluator(recognizer=rec)
+        clean = _make_structured_bgr(variant=0, size=160)
+        cloaked = _make_structured_bgr(variant=1, size=160)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            df, summary, csv_p, json_p, plot_p = evaluator.run_stress_test(
+                clean_bgr=clean,
+                cloaked_bgr=cloaked,
+                output_dir=tmpdir,
+                detect_face=False,
+                recognizers=("facenet", "arcface"),
+            )
+            self.assertEqual(len(df), 9)
+            self.assertTrue(csv_p.is_file())
+            self.assertTrue(json_p.is_file())
+            self.assertTrue(plot_p.is_file())
+            self.assertEqual(plot_p.name, "robustness_curve.png")
+            self.assertGreater(plot_p.stat().st_size, 0)
+            self.assertIn("stress_test_survival_rate", summary)
+            self.assertEqual(len(summary["transferability"]), 2)
+
+            md_p, html_p = generate_evaluation_report(
+                tmpdir,
+                summary,
+                stress_df=df,
+                transfer_results=summary["transferability"],
+                chart_path=plot_p,
+            )
+            self.assertTrue(md_p.is_file())
+            self.assertTrue(html_p is not None and html_p.is_file())
+            md_text = md_p.read_text(encoding="utf-8")
+            self.assertIn("Clean Cosine Similarity", md_text)
+            self.assertIn("Protection Score (%)", md_text)
+            self.assertIn("SSIM", md_text)
+            self.assertIn("Stress-Test Survival Rate", md_text)
+            self.assertIn("robustness_curve.png", md_text)
+
+    def test_targeted_evaluation_and_multi_face_scoring(self) -> None:
+        rec = _make_recognizer()
+        clean = _make_structured_bgr(variant=0, size=160)
+        target_decoy = _make_structured_bgr(variant=1, size=160)
+        # Blend cloaked toward target_decoy so source similarity drops and target similarity increases
+        cloaked = np.clip(0.25 * clean.astype(np.float32) + 0.75 * target_decoy.astype(np.float32), 0, 255).astype(
+            np.uint8
+        )
+
+        res = rec.evaluate_transferability(
+            clean, cloaked, recognizers=("facenet", "arcface", "onnx_arcface"), detect_face=False
+        )
+        self.assertEqual(len(res), 3)
+        self.assertEqual(res[0].recognizer, "FaceNet")
+        self.assertEqual(res[0].status, "ok")
+        self.assertEqual(res[1].status, "skipped_unavailable")
+        self.assertEqual(res[2].status, "skipped_unavailable")
+
+        tg = rec.evaluate_targeted(clean, cloaked, target_decoy, detect_face=False)
+        self.assertIsNotNone(tg.source_evasion_drop)
+        self.assertIsNotNone(tg.target_alignment_gain)
+        self.assertGreater(tg.source_evasion_drop, 0.0)
+        self.assertGreater(tg.target_alignment_gain, 0.0)
+
+        # Multi-face scoring via upload_cloaker and ProtectionScorer.score_multi_face
+        scorer = ProtectionScorer(recognizer=rec)
+        scene = np.full((240, 320, 3), 110, dtype=np.uint8)
+        boxes_xyxy = np.array([[20.0, 30.0, 120.0, 150.0], [170.0, 40.0, 290.0, 180.0]], dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_p = Path(tmpdir) / "two_faces.png"
+            out_p = Path(tmpdir) / "two_faces_cloaked.png"
+            cv2.imwrite(str(in_p), scene)
+            with (
+                mock.patch("src.upload_cloaker._resolve_perturbation_path", return_value=None),
+                mock.patch("src.upload_cloaker._detect_face_boxes_bgr", return_value=boxes_xyxy),
+            ):
+                up_res = cloak_uploaded_photo(
+                    in_p, out_p, perturbation_path=None, strength=1.0, detect_face=True, recognizer=rec
+                )
+            self.assertEqual(up_res.face_count, 2)
+            self.assertEqual(len(up_res.per_face_results), 2)
+
+        multi_scores = scorer.score_multi_face(
+            scene, clean_frame_bgr=scene, face_bboxes=[(20, 30, 100, 120), (170, 40, 120, 140)]
+        )
+        self.assertEqual(len(multi_scores), 2)
 
 
 if __name__ == "__main__":

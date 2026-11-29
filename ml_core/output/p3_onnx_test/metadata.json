@@ -1,0 +1,46 @@
+{
+  "clean_cosine_similarity": 0.9876999855041504,
+  "cloaked_cosine_similarity": 0.9342635273933411,
+  "robust_cloaked_cosine_similarity": 0.8465831279754639,
+  "final_ssim": 0.98973149061203,
+  "final_lpips": 0.06228054687380791,
+  "eps": 0.06274509803921569,
+  "eps_255": 16.0,
+  "runtime_sec": 22.157521600005566,
+  "perturbation_shape": [
+    160,
+    160,
+    3
+  ],
+  "perturbation_dtype": "float32",
+  "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
+  "onnx_telemetry": {
+    "onnx_path": "output\\p3_onnx_test\\generator.onnx",
+    "torch_cpu_latency_ms": 11.76,
+    "onnxruntime_available": true,
+    "parity_max_abs_diff": 2.2351741790771484e-08,
+    "parity_passed": true,
+    "onnx_cpu_latency_ms": 5.778
+  },
+  "config": {
+    "eps": 0.06274509803921569,
+    "steps": 30,
+    "batch_size": 8,
+    "lr": 0.005,
+    "perceptual_metric": "lpips",
+    "perceptual_weight": 0.5,
+    "eot_samples": 1,
+    "use_diff_jpeg": true,
+    "jpeg_quality_range": [
+      50,
+      95
+    ],
+    "seed": 42,
+    "mode": "generator",
+    "tv_weight": 0.0,
+    "adaptive_ensemble": false,
+    "target_weight": 1.0,
+    "export_onnx": true
+  },
+  "encoder": "FaceNet(vggface2)"
+}

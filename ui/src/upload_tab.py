@@ -338,6 +338,9 @@ class UploadCloakerTab(QWidget):
         self.setStyleSheet("UploadCloakerTab { background-color: #121212; }")
         self._build_ui()
 
+    def set_perturbation_path(self, path: Optional[str]) -> None:
+        self._perturbation_path = path
+
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 12)

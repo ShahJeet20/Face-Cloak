@@ -5,6 +5,7 @@ Main QMainWindow for the FaceCloak dashboard.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .benchmark_tab import BenchmarkTab
 from .controls import ControlPanel
 from .upload_tab import UploadCloakerTab
 from .video_panels import VideoPanelStrip
@@ -92,13 +94,21 @@ class MainWindow(QMainWindow):
         mode: str = "mesh",
         anti_flicker: bool = True,
         perturbation_source: Optional[str] = None,
+        max_faces: int = 1,
+        adaptive_blend: bool = True,
+        async_capture: bool = True,
+        generator_path: Optional[str] = None,
     ):
         super().__init__()
         self._mock = mock
         self._no_vcam = no_vcam
         self._mode = mode if mode in ("bbox", "mesh") else "mesh"
         self._anti_flicker = bool(anti_flicker)
+        self._max_faces = max(1, min(4, int(max_faces)))
+        self._adaptive_blend = bool(adaptive_blend)
+        self._async_capture = bool(async_capture)
         self._perturbation_path = perturbation_path
+        self._generator_path = generator_path
         self._latest_raw: Optional[np.ndarray] = None
         self._latest_cloaked: Optional[np.ndarray] = None
         self._last_metrics: dict = {}
@@ -131,15 +141,20 @@ class MainWindow(QMainWindow):
         self._video_strip = VideoPanelStrip()
         live_layout.addWidget(self._video_strip, 1)
 
+        active_source = generator_path or perturbation_path
         pert_label = (
             "Mock (synthetic)"
             if mock
-            else (perturbation_source or perturbation_path or "Dummy / Auto")
+            else (perturbation_source or (Path(active_source).name if active_source else None) or "Dummy / Auto")
         )
         self._controls = ControlPanel(
             initial_mode=self._mode,
             initial_anti_flicker=self._anti_flicker,
             perturbation_label=pert_label,
+            initial_max_faces=self._max_faces,
+            initial_adaptive_blend=self._adaptive_blend,
+            initial_async_capture=self._async_capture,
+            initial_source_path=active_source,
         )
         live_layout.addWidget(self._controls)
 
@@ -148,6 +163,14 @@ class MainWindow(QMainWindow):
         # Tab 2: Photo Upload Cloaker
         self._upload_tab = UploadCloakerTab(mock=mock, perturbation_path=perturbation_path)
         self._tabs.addTab(self._upload_tab, "📷  Photo Upload Cloaker")
+
+        # Tab 3: Platform Stress-Test & Evaluation Report
+        self._benchmark_tab = BenchmarkTab(
+            mock=mock,
+            perturbation_path=perturbation_path,
+            upload_tab=self._upload_tab,
+        )
+        self._tabs.addTab(self._benchmark_tab, "📊  Stress-Test & Report")
 
         root_layout.addWidget(self._tabs)
 
@@ -159,15 +182,14 @@ class MainWindow(QMainWindow):
         self._status_label = QLabel("Ready")
         self._status.addWidget(self._status_label)
 
-        self._mock_badge = QLabel(
-            "  [MOCK MODE]  " if mock else f"  [{pert_label}]  "
-        )
-        self._mock_badge.setStyleSheet(
-            "color: #ffea00; font-weight: bold;"
-            if mock
-            else "color: #00e676; font-weight: bold;"
-        )
+        self._rec_badge = QLabel("  ● REC  ")
+        self._rec_badge.setStyleSheet("color: #ff1744; font-weight: bold;")
+        self._rec_badge.setVisible(False)
+        self._status.addPermanentWidget(self._rec_badge)
+
+        self._mock_badge = QLabel("")
         self._status.addPermanentWidget(self._mock_badge)
+        self._refresh_backend_badge()
 
         # ------------------------------------------------------------------
         # Workers
@@ -183,6 +205,10 @@ class MainWindow(QMainWindow):
             strength=strength,
             mode=self._mode,
             anti_flicker=self._anti_flicker,
+            max_faces=self._max_faces,
+            adaptive_blend=self._adaptive_blend,
+            async_capture=self._async_capture,
+            generator_path=self._generator_path,
         )
         self._scorer_worker = ScorerWorker(
             mock=mock,
@@ -201,7 +227,12 @@ class MainWindow(QMainWindow):
         self._controls.strength_changed.connect(self._pipeline_worker.set_strength)
         self._controls.mode_changed.connect(self._on_mode_changed)
         self._controls.anti_flicker_changed.connect(self._on_anti_flicker_changed)
+        self._controls.max_faces_changed.connect(self._on_max_faces_changed)
+        self._controls.adaptive_blend_changed.connect(self._on_adaptive_blend_changed)
+        self._controls.async_capture_changed.connect(self._on_async_capture_changed)
+        self._controls.cloak_source_changed.connect(self._on_cloak_source_changed)
         self._upload_tab.status_message.connect(self._update_status)
+        self._benchmark_tab.status_message.connect(self._update_status)
 
         # ------------------------------------------------------------------
         # Keyboard shortcuts
@@ -211,6 +242,9 @@ class MainWindow(QMainWindow):
 
         cloak_shortcut = QShortcut(QKeySequence("Space"), self)
         cloak_shortcut.activated.connect(self._controls.cloak_btn._on_click)
+
+        fullscreen_shortcut = QShortcut(QKeySequence("F11"), self)
+        fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
 
         # ------------------------------------------------------------------
         # Start workers
@@ -267,6 +301,7 @@ class MainWindow(QMainWindow):
     def _on_mode_changed(self, mode: str) -> None:
         self._mode = mode
         self._pipeline_worker.set_mode(mode)
+        self._refresh_backend_badge()
         self._update_status(f"Tracking mode switched to {mode.upper()}")
 
     def _on_anti_flicker_changed(self, enabled: bool) -> None:
@@ -274,10 +309,74 @@ class MainWindow(QMainWindow):
         self._pipeline_worker.set_anti_flicker(enabled)
         self._update_status(f"Anti-flicker {'ON' if enabled else 'OFF'}")
 
+    def _on_max_faces_changed(self, max_faces: int) -> None:
+        self._max_faces = max(1, min(4, int(max_faces)))
+        self._pipeline_worker.set_max_faces(self._max_faces)
+        self._refresh_backend_badge()
+        self._update_status(f"Max faces set to {self._max_faces}")
+
+    def _on_adaptive_blend_changed(self, enabled: bool) -> None:
+        self._adaptive_blend = bool(enabled)
+        self._pipeline_worker.set_adaptive_blend(self._adaptive_blend)
+        self._refresh_backend_badge()
+        self._update_status(f"Adaptive blend {'ON' if enabled else 'OFF'}")
+
+    def _on_async_capture_changed(self, enabled: bool) -> None:
+        self._async_capture = bool(enabled)
+        self._pipeline_worker.set_async_capture(self._async_capture)
+        self._refresh_backend_badge()
+        self._update_status(f"Async capture {'ON' if enabled else 'OFF'}")
+
+    def _on_cloak_source_changed(self, path: str) -> None:
+        self._pipeline_worker.set_cloak_source(path)
+        if path.lower().endswith((".onnx", ".pt")):
+            self._generator_path = path
+        else:
+            self._generator_path = None
+            self._perturbation_path = path
+            self._upload_tab.set_perturbation_path(path)
+            self._benchmark_tab.set_perturbation_path(path)
+        self._refresh_backend_badge()
+        self._update_status(f"Cloak source switched to {Path(path).name}")
+
+    def _refresh_backend_badge(self) -> None:
+        if self._mock:
+            self._mock_badge.setText("  [Mock Mode]  ")
+            self._mock_badge.setStyleSheet("color: #ffea00; font-weight: bold;")
+            return
+
+        parts = [self._mode.capitalize()]
+        if self._adaptive_blend:
+            parts.append("Adaptive")
+        if self._async_capture:
+            parts.append("Async")
+        if self._max_faces > 1:
+            parts.append(f"{self._max_faces}xFaces")
+
+        if self._generator_path:
+            ext = Path(self._generator_path).suffix.lower()
+            src_tag = "ONNX Generator" if ext == ".onnx" else "PyTorch Generator"
+            badge = f"{' + '.join(parts)} | {src_tag}"
+        else:
+            badge = " + ".join(parts)
+
+        self._mock_badge.setText(f"  [{badge}]  ")
+        self._mock_badge.setStyleSheet("color: #00e676; font-weight: bold;")
+
+    def toggle_fullscreen(self) -> None:
+        """Toggle presentation fullscreen mode (F11)."""
+        if self.isFullScreen():
+            self.showNormal()
+            self._update_status("Exited fullscreen mode")
+        else:
+            self.showFullScreen()
+            self._update_status("Presentation fullscreen mode (press F11 to exit)")
+
     def _toggle_recording(self) -> None:
         recording = self._recorder.toggle()
+        self._rec_badge.setVisible(recording)
         self._update_status(
-            f"⏺ Recording → ui/recordings/demo_backup.mp4"
+            f"● REC → ui/recordings/demo_backup.mp4"
             if recording else "⏹ Recording stopped"
         )
 
@@ -292,6 +391,7 @@ class MainWindow(QMainWindow):
         """Clean shutdown: stop workers, release recorder."""
         self._recorder.release()
         self._upload_tab.shutdown()
+        self._benchmark_tab.shutdown()
         self._pipeline_worker.stop()
         self._scorer_worker.stop()
         event.accept()

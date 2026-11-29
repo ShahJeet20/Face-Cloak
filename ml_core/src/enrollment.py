@@ -244,3 +244,33 @@ def load_enrollment_images(
 
     stacked = np.stack(crops, axis=0).astype(np.float32) / 255.0
     return torch.from_numpy(stacked).permute(0, 3, 1, 2).contiguous()
+
+
+def load_single_face_image(
+    image_path: Union[str, Path],
+    image_size: int = 160,
+    align: bool = True,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Load and align a single face image into a float32 tensor (1, 3, H, W) in [0, 1]."""
+    path = Path(image_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Target face image not found: {path}")
+
+    bgr = cv2.imread(str(path))
+    if bgr is None:
+        raise RuntimeError(f"Failed to read target face image: {path}")
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    if align:
+        mtcnn = create_mtcnn(image_size=image_size, device=device)
+        aligned = mtcnn(rgb)
+        if aligned is not None:
+            crop = _crop_tensor_to_uint8_rgb(aligned).astype(np.float32) / 255.0
+            return torch.from_numpy(crop).permute(2, 0, 1).unsqueeze(0).contiguous()
+
+    if rgb.shape[0] != image_size or rgb.shape[1] != image_size:
+        rgb = cv2.resize(rgb, (image_size, image_size), interpolation=cv2.INTER_AREA)
+
+    arr = rgb.astype(np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).contiguous()

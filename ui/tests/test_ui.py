@@ -409,7 +409,7 @@ class TestVideoLabel(unittest.TestCase):
 # ===========================================================================
 
 class TestMainWindowTabs(unittest.TestCase):
-    """MainWindow must wrap Live Video Cloak and Photo Upload Cloaker in QTabWidget."""
+    """MainWindow must wrap Live Video, Photo Upload, and Stress-Test tabs in QTabWidget."""
 
     def test_two_tabs_present_in_mock_mode(self):
         _get_app()
@@ -417,11 +417,14 @@ class TestMainWindowTabs(unittest.TestCase):
 
         win = MainWindow(mock=True, no_vcam=True, width=160, height=120, target_fps=30.0)
         try:
-            self.assertEqual(win._tabs.count(), 2)
+            self.assertEqual(win._tabs.count(), 3)
             self.assertIn("Live Video Cloak", win._tabs.tabText(0))
             self.assertIn("Photo Upload Cloaker", win._tabs.tabText(1))
+            self.assertIn("Stress-Test & Report", win._tabs.tabText(2))
 
             # Switch between tabs cleanly
+            win._tabs.setCurrentIndex(2)
+            self.assertEqual(win._tabs.currentIndex(), 2)
             win._tabs.setCurrentIndex(1)
             self.assertEqual(win._tabs.currentIndex(), 1)
             win._tabs.setCurrentIndex(0)
@@ -619,6 +622,279 @@ class TestEndToEndIntegration(unittest.TestCase):
             res = pipe.process_frame(frame)
         self.assertTrue(res.metrics.face_detected)
         self.assertFalse(np.array_equal(res.cloaked_frame, frame))
+
+
+# ===========================================================================
+# 10. Phase 3 Polish: 3 Tabs, Sidebar Controls, Shortcuts, & Stress-Test Tab
+# ===========================================================================
+
+class TestPhase3Features(unittest.TestCase):
+    """Verify Phase 3 features cleanly in headless offscreen mode."""
+
+    def test_phase3_cli_flags_and_main_window_three_tabs(self):
+        app = _get_app()
+        from ui.main import parse_args
+        from ui.src.main_window import MainWindow
+
+        args_default = parse_args(["--mock"])
+        self.assertEqual(args_default.max_faces, 1)
+        self.assertTrue(args_default.adaptive_blend)
+        self.assertTrue(args_default.async_capture)
+        self.assertIsNone(args_default.generator)
+
+        args_custom = parse_args([
+            "--mock",
+            "--max-faces", "3",
+            "--no-adaptive-blend",
+            "--no-async-capture",
+            "--generator", "my_gen.onnx",
+        ])
+        self.assertEqual(args_custom.max_faces, 3)
+        self.assertFalse(args_custom.adaptive_blend)
+        self.assertFalse(args_custom.async_capture)
+        self.assertEqual(args_custom.generator, "my_gen.onnx")
+
+        win = MainWindow(
+            mock=True,
+            no_vcam=True,
+            max_faces=2,
+            adaptive_blend=True,
+            async_capture=True,
+        )
+        self.assertEqual(win._tabs.count(), 3)
+        self.assertIn("Live Video", win._tabs.tabText(0))
+        self.assertIn("Photo Upload", win._tabs.tabText(1))
+        self.assertIn("Stress-Test", win._tabs.tabText(2))
+
+        # Test recording indicator toggle + fullscreen shortcut helper without crash
+        self.assertFalse(win._rec_badge.isVisible())
+        win._toggle_recording()
+        self.assertTrue(win._recorder.recording)
+        self.assertFalse(win._rec_badge.isHidden())
+        win._toggle_recording()
+        self.assertFalse(win._recorder.recording)
+        self.assertTrue(win._rec_badge.isHidden())
+
+        win.toggle_fullscreen()
+        app.processEvents()
+        win.toggle_fullscreen()
+        app.processEvents()
+        win.close()
+
+    def test_phase3_sidebar_controls_and_faces_telemetry(self):
+        _get_app()
+        from ui.src.controls import ControlPanel
+
+        ctrl = ControlPanel(
+            initial_max_faces=2,
+            initial_adaptive_blend=True,
+            initial_async_capture=True,
+        )
+        self.assertEqual(ctrl.max_faces_spin.value(), 2)
+        self.assertTrue(ctrl.adaptive_blend_cb.isChecked())
+        self.assertTrue(ctrl.async_capture_cb.isChecked())
+
+        faces_events: list[int] = []
+        adapt_events: list[bool] = []
+        async_events: list[bool] = []
+        src_events: list[str] = []
+        ctrl.max_faces_changed.connect(faces_events.append)
+        ctrl.adaptive_blend_changed.connect(adapt_events.append)
+        ctrl.async_capture_changed.connect(async_events.append)
+        ctrl.cloak_source_changed.connect(src_events.append)
+
+        ctrl.max_faces_spin.setValue(4)
+        ctrl.adaptive_blend_cb.setChecked(False)
+        ctrl.async_capture_cb.setChecked(False)
+        ctrl.set_cloak_source("ml_core/output/my_gen/generator.onnx", emit=True)
+
+        self.assertEqual(faces_events, [4])
+        self.assertEqual(adapt_events, [False])
+        self.assertEqual(async_events, [False])
+        self.assertEqual(src_events, ["ml_core/output/my_gen/generator.onnx"])
+
+        ctrl.update_telemetry(
+            fps=60.0,
+            metrics={"det_ms": 4.2, "app_ms": 2.1, "total_ms": 6.3, "face_count": 3},
+            vcam_active=True,
+        )
+        self.assertEqual(ctrl.telemetry._faces_label.text(), "Faces: 3")
+        self.assertEqual(ctrl.telemetry._fields["fps"].text(), "60.0")
+
+    def test_benchmark_tab_mock_stress_test_and_report_export(self):
+        app = _get_app()
+        import cv2
+        from ui.src.benchmark_tab import BenchmarkTab
+        from ui.src.upload_tab import UploadCloakerTab
+
+        with tempfile.TemporaryDirectory() as tmp:
+            photo_path = os.path.join(tmp, "portrait.png")
+            img = np.full((240, 240, 3), 130, dtype=np.uint8)
+            cv2.circle(img, (120, 120), 65, (185, 165, 150), -1)
+            cv2.imwrite(photo_path, img)
+
+            upload_tab = UploadCloakerTab(mock=True)
+            self.assertTrue(upload_tab.load_photo(photo_path))
+
+            bench_tab = BenchmarkTab(mock=True, upload_tab=upload_tab)
+            self.assertTrue(bench_tab.use_upload_tab_photo())
+            self.assertTrue(bench_tab._run_btn.isEnabled())
+
+            bench_tab.start_stress_test()
+            done = _pump_events_until(lambda: bench_tab._last_result is not None, timeout_s=8.0)
+            app.processEvents()
+
+            self.assertTrue(done, "Mock stress-test did not finish within timeout")
+            res = bench_tab._last_result
+            assert res is not None
+            self.assertTrue(os.path.isfile(res["chart_path"]))
+            self.assertEqual(bench_tab._table.rowCount(), 9)
+            self.assertIn(bench_tab._status_val.text(), ("PASS", "FAIL"))
+            self.assertTrue(bench_tab._export_btn.isEnabled())
+            self.assertIsNotNone(bench_tab._chart_label.pixmap())
+            self.assertFalse(bench_tab._chart_label.pixmap().isNull())
+
+            report_out = os.path.join(tmp, "evaluation_report.md")
+            self.assertTrue(bench_tab.export_report_to_path(report_out))
+            self.assertTrue(os.path.isfile(report_out))
+            with open(report_out, "r", encoding="utf-8") as f:
+                md = f.read()
+            self.assertIn("Face-Cloak Evaluation Benchmark Report", md)
+            self.assertIn("Worst-Case Degraded Similarity", md)
+
+            bench_tab.shutdown()
+            upload_tab.shutdown()
+
+    def test_live_benchmark_tab_surfaces_error_instead_of_mock_fallback(self):
+        app = _get_app()
+        import cv2
+        from unittest.mock import patch
+        from ui.src.benchmark_tab import BenchmarkTab, StressTestWorker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            photo_path = os.path.join(tmp, "portrait.png")
+            cv2.imwrite(photo_path, np.full((160, 160, 3), 120, dtype=np.uint8))
+
+            bench_tab = BenchmarkTab(mock=False)
+            self.assertTrue(bench_tab.load_photo(photo_path))
+            self.assertAlmostEqual(bench_tab._strength_spin.value(), 1.5, places=2)
+
+            errors: list[str] = []
+            bench_tab.status_message.connect(errors.append)
+
+            with patch.object(
+                StressTestWorker,
+                "_run_real_stress_test",
+                side_effect=RuntimeError("synthetic evaluation boom"),
+            ):
+                bench_tab.start_stress_test()
+                done = _pump_events_until(
+                    lambda: bench_tab._status_val.text() == "ERROR",
+                    timeout_s=5.0,
+                )
+                app.processEvents()
+
+            self.assertTrue(done, "Live stress-test failure was not surfaced to UI")
+            self.assertIsNone(bench_tab._last_result)
+            self.assertIn("synthetic evaluation boom", bench_tab._status_note.text())
+            self.assertTrue(any("synthetic evaluation boom" in m for m in errors))
+            bench_tab.shutdown()
+
+    def test_live_benchmark_tab_uses_real_evaluation_modules_not_mock(self):
+        import importlib.util
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import cv2
+        import numpy as _np
+        from ui.src.benchmark_tab import BenchmarkTab
+
+        _get_app()
+        if not (importlib.util.find_spec("pandas") and importlib.util.find_spec("torch")):
+            self.skipTest("evaluation deps (pandas/torch) not installed in this venv")
+
+        import pandas as pd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = os.path.join(tmp, "out")
+            os.makedirs(tmp_path, exist_ok=True)
+            photo_path = os.path.join(tmp, "face.png")
+            cv2.imwrite(photo_path, _np.full((160, 160, 3), 140, dtype=_np.uint8))
+            pert_path = os.path.join(tmp, "pert.npy")
+            _np.save(pert_path, _np.zeros((160, 160, 3), dtype=_np.float32))
+
+            captured: dict = {}
+
+            def _fake_cloak(input_path, output_path, strength=1.0, perturbation_path=None):
+                captured["strength"] = strength
+                captured["perturbation_path"] = perturbation_path
+                cv2.imwrite(str(output_path), _np.full((160, 160, 3), 142, dtype=_np.uint8))
+                return SimpleNamespace(output_path=str(output_path))
+
+            class _FakeEvaluator:
+                def __init__(self, recognizer=None):
+                    captured["recognizer_cls"] = type(recognizer).__name__
+
+                def run_stress_test(self, clean_bgr, cloaked_bgr, output_dir, **kwargs):
+                    out_d = os.fspath(output_dir)
+                    df = pd.DataFrame(
+                        [
+                            {
+                                "degradation": "Baseline (Cloaked)",
+                                "cosine_similarity": 0.25,
+                                "protection_score": 58.3,
+                                "ssim": 0.97,
+                                "is_protected": True,
+                            },
+                            {
+                                "degradation": "JPEG Q=30",
+                                "cosine_similarity": 0.42,
+                                "protection_score": 30.0,
+                                "ssim": 0.90,
+                                "is_protected": True,
+                            },
+                        ]
+                    )
+                    summary = {
+                        "clean_cosine_similarity": 1.0,
+                        "cloaked_cosine_similarity": 0.25,
+                        "protection_score": 58.3,
+                        "ssim": 0.97,
+                        "stress_test_survival_rate": 100.0,
+                        "threshold": 0.60,
+                    }
+                    csv_p = os.path.join(out_d, "stress_test_results.csv")
+                    json_p = os.path.join(out_d, "stress_test_results.json")
+                    plot_p = os.path.join(out_d, "robustness_curve.png")
+                    df.to_csv(csv_p, index=False)
+                    with open(json_p, "w", encoding="utf-8") as jf:
+                        json.dump(summary, jf)
+                    cv2.imwrite(plot_p, _np.zeros((100, 200, 3), dtype=_np.uint8))
+                    from pathlib import Path as _P
+                    return df, summary, _P(csv_p), _P(json_p), _P(plot_p)
+
+            bench_tab = BenchmarkTab(mock=False, perturbation_path=pert_path)
+            bench_tab.load_photo(photo_path)
+            bench_tab._strength_spin.setValue(1.5)
+
+            with (
+                patch("evaluation.src.recognizer.VictimRecognizer") as mock_rec_cls,
+                patch("evaluation.src.upload_cloaker.cloak_uploaded_photo", side_effect=_fake_cloak),
+                patch("evaluation.src.robustness.RobustnessEvaluator", side_effect=_FakeEvaluator),
+            ):
+                mock_rec_cls.return_value = SimpleNamespace(facenet_threshold=0.60)
+                bench_tab.start_stress_test()
+                done = _pump_events_until(lambda: bench_tab._last_result is not None, timeout_s=8.0)
+
+            self.assertTrue(done)
+            assert bench_tab._last_result is not None
+            self.assertFalse(bench_tab._last_result["used_fallback"])
+            self.assertIn("(Live)", bench_tab._status_note.text())
+            self.assertAlmostEqual(captured["strength"], 1.5, places=2)
+            self.assertEqual(captured["perturbation_path"], pert_path)
+            self.assertTrue(os.path.isfile(bench_tab._last_result["json_path"]))
+            self.assertTrue(os.path.isfile(bench_tab._last_result["csv_path"]))
+            bench_tab.shutdown()
 
 
 # ===========================================================================

@@ -85,6 +85,23 @@ python main.py optimize --input-dir data/enrollment --ensemble --arcface-weights
 python main.py optimize --synthetic --mode generator
 ```
 
+### 5. Phase 3: ONNX Export, Targeted Cloaking, TV Smoothness & Adaptive Ensemble
+
+```powershell
+# Smoothness-regularized PGD (--tv-weight suppresses pixel checkerboard artifacts)
+python main.py optimize --synthetic --tv-weight 0.05
+
+# Targeted decoy cloaking (push away from user identity & toward target decoy face)
+python main.py optimize --input-dir data/enrollment --target-image path\to\decoy.jpg
+
+# Adaptive ensemble + ArcFace weights diagnostic check
+python main.py --check-weights
+python main.py optimize --synthetic --ensemble --adaptive-ensemble
+
+# Export Phase 3 CloakGenerator to ONNX (opset 17) + parity/latency check
+python main.py optimize --synthetic --mode generator --export-onnx
+```
+
 ---
 
 ## Team Integration Contracts

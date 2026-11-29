@@ -163,12 +163,17 @@ class PipelineWorker(QThread):
         strength: float = 1.0,
         mode: str = "mesh",
         anti_flicker: bool = True,
+        max_faces: int = 1,
+        adaptive_blend: bool = True,
+        async_capture: bool = True,
+        generator_path: Optional[str] = None,
         parent=None,
     ):
         super().__init__(parent)
         self._mock = mock
         self._no_vcam = no_vcam
         self._perturbation_path = perturbation_path
+        self._generator_path = generator_path
         self._camera_index = camera_index
         self._width = width
         self._height = height
@@ -176,7 +181,13 @@ class PipelineWorker(QThread):
         self._strength = strength
         self._mode = mode if mode in ("bbox", "mesh") else "mesh"
         self._anti_flicker = bool(anti_flicker)
+        self._max_faces = max(1, min(4, int(max_faces)))
+        self._adaptive_blend = bool(adaptive_blend)
+        self._async_capture = bool(async_capture)
         self._pending_mode: Optional[str] = None
+        self._pending_max_faces: Optional[int] = None
+        self._pending_async_capture: Optional[bool] = None
+        self._pending_cloak_source: Optional[str] = None
 
         self._mutex = QMutex()
         self._enabled = True
@@ -224,6 +235,40 @@ class PipelineWorker(QThread):
             if mode != self._mode:
                 self._mode = mode
                 self._pending_mode = mode
+
+    def set_max_faces(self, max_faces: int) -> None:
+        clamped = max(1, min(4, int(max_faces)))
+        with QMutexLocker(self._mutex):
+            if clamped != self._max_faces:
+                self._max_faces = clamped
+                self._pending_max_faces = clamped
+
+    def set_adaptive_blend(self, enabled: bool) -> None:
+        with QMutexLocker(self._mutex):
+            self._adaptive_blend = bool(enabled)
+        if self._pipeline is not None:
+            try:
+                self._pipeline.set_adaptive_blend(bool(enabled))
+            except Exception:
+                pass
+
+    def set_async_capture(self, enabled: bool) -> None:
+        with QMutexLocker(self._mutex):
+            val = bool(enabled)
+            if val != self._async_capture:
+                self._async_capture = val
+                self._pending_async_capture = val
+
+    def set_cloak_source(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        with QMutexLocker(self._mutex):
+            if path.lower().endswith((".onnx", ".pt")):
+                self._generator_path = path
+            else:
+                self._perturbation_path = path
+                self._generator_path = None
+            self._pending_cloak_source = path
 
     def toggle_enabled(self) -> None:
         with QMutexLocker(self._mutex):
@@ -288,6 +333,7 @@ class PipelineWorker(QThread):
                 "app_ms": 3.0 + math.sin(t * 0.7),
                 "vcam_ms": 0.0,
                 "total_ms": 11.0 + 2.0 * math.sin(t * 0.5),
+                "face_count": 1,
             }
 
             self.frame_ready.emit(raw, amp, cloaked, metrics)
@@ -317,12 +363,19 @@ class PipelineWorker(QThread):
             anti_flicker = self._anti_flicker
             strength = self._strength
             enabled = self._enabled
+            max_faces = self._max_faces
+            adaptive_blend = self._adaptive_blend
+            async_capture = self._async_capture
+            generator_path = self._generator_path
 
         pert_kwargs: dict = {}
         if self._perturbation_path and os.path.isfile(self._perturbation_path):
             pert_kwargs["perturbation_path"] = self._perturbation_path
         else:
             pert_kwargs["perturbation_array"] = np.zeros((160, 160, 3), dtype=np.float32)
+
+        if generator_path and os.path.isfile(generator_path):
+            pert_kwargs["generator_path"] = generator_path
 
         try:
             self._pipeline = CloakPipeline(
@@ -335,6 +388,9 @@ class PipelineWorker(QThread):
                 enabled=enabled,
                 mode=mode,
                 anti_flicker=anti_flicker,
+                max_faces=max_faces,
+                adaptive_blend=adaptive_blend,
+                async_capture=async_capture,
                 **pert_kwargs,
             )
             self._pipeline.open()
@@ -351,6 +407,9 @@ class PipelineWorker(QThread):
                         enabled=enabled,
                         mode="bbox",
                         anti_flicker=anti_flicker,
+                        max_faces=max_faces,
+                        adaptive_blend=adaptive_blend,
+                        async_capture=async_capture,
                         **pert_kwargs,
                     )
                     self._pipeline.open()
@@ -383,16 +442,53 @@ class PipelineWorker(QThread):
 
                 with QMutexLocker(self._mutex):
                     new_mode = self._pending_mode
+                    new_max_faces = self._pending_max_faces
+                    new_async = self._pending_async_capture
+                    new_source = self._pending_cloak_source
+                    cur_mode = self._mode
+                    cur_max_faces = self._max_faces
                     self._pending_mode = None
+                    self._pending_max_faces = None
+                    self._pending_async_capture = None
+                    self._pending_cloak_source = None
 
-                if new_mode is not None and self._pipeline is not None:
+                if (new_mode is not None or new_max_faces is not None) and self._pipeline is not None:
                     try:
-                        new_tracker = FaceTracker(mode=new_mode)
+                        new_tracker = FaceTracker(mode=cur_mode, max_faces=cur_max_faces)
                         old_tracker = self._pipeline.tracker
                         self._pipeline.tracker = new_tracker
+                        self._pipeline.max_faces = cur_max_faces
                         old_tracker.close()
                     except Exception as exc:
-                        print(f"[PipelineWorker] Failed to switch mode to '{new_mode}': {exc}")
+                        print(f"[PipelineWorker] Failed to update tracker ({cur_mode}, {cur_max_faces}): {exc}")
+
+                if new_async is not None and self._pipeline is not None:
+                    try:
+                        from video_pipeline.src.pipeline import ThreadedCamera  # type: ignore
+
+                        self._pipeline.async_capture = bool(new_async)
+                        if new_async and self._pipeline._cap is not None:
+                            if self._pipeline._threaded_cam is None:
+                                self._pipeline._threaded_cam = ThreadedCamera(self._pipeline._cap).start()
+                        elif not new_async and self._pipeline._threaded_cam is not None:
+                            self._pipeline._threaded_cam.stop()
+                            self._pipeline._threaded_cam = None
+                    except Exception as exc:
+                        print(f"[PipelineWorker] Failed to toggle async capture: {exc}")
+
+                if new_source is not None and self._pipeline is not None:
+                    try:
+                        if new_source.lower().endswith((".onnx", ".pt")):
+                            from video_pipeline.src.pipeline import LiveGeneratorBackend  # type: ignore
+
+                            self._pipeline._generator = LiveGeneratorBackend(new_source)
+                            self._pipeline.generator_path = new_source
+                        else:
+                            self._pipeline._generator = None
+                            self._pipeline.generator_path = None
+                            self._pipeline.update_perturbation(new_source)
+                    except Exception as exc:
+                        print(f"[PipelineWorker] Failed to switch cloak source '{new_source}': {exc}")
 
                 result = self._pipeline.process_frame(compute_amplified=True)
                 if result is None:
@@ -408,6 +504,9 @@ class PipelineWorker(QThread):
                         "app_ms": getattr(m, "apply_ms", getattr(m, "app_ms", 0.0)),
                         "vcam_ms": getattr(m, "vcam_ms", 0.0),
                         "total_ms": getattr(m, "total_ms", 0.0),
+                        "face_count": getattr(
+                            m, "face_count", 1 if getattr(m, "face_detected", False) else 0
+                        ),
                     }
 
                 self.frame_ready.emit(

@@ -54,6 +54,41 @@ class ComparisonResult:
         return asdict(self)
 
 
+@dataclass(slots=True)
+class RecognizerTransferResult:
+    """Per-model clean vs. cloaked similarity and protection score."""
+
+    recognizer: str
+    status: str  # "ok" | "skipped_unavailable" | "no_face_detected"
+    clean_similarity: Optional[float]
+    cloaked_similarity: Optional[float]
+    protection_score: Optional[float]
+    is_protected: Optional[bool]
+    threshold: float
+    note: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class TargetedEvalResult:
+    """Targeted identity cloaking evaluation: source evasion + target decoy alignment."""
+
+    source_clean_similarity: Optional[float]
+    source_cloaked_similarity: Optional[float]
+    source_evasion_drop: Optional[float]
+    source_protection_score: Optional[float]
+    source_is_protected: Optional[bool]
+    target_clean_similarity: Optional[float]
+    target_cloaked_similarity: Optional[float]
+    target_alignment_gain: Optional[float]
+    threshold: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
 class FaceNetBackend:
     """Normalized 512-D embedding extractor backed by InceptionResnetV1 + MTCNN."""
 
@@ -197,6 +232,60 @@ class ArcFaceBackend:
         return (emb / norm) if norm > 1e-12 else emb
 
 
+class ONNXArcFaceBackend:
+    """Optional ONNX Runtime ArcFace embedding extractor (112x112 RGB [-1, 1])."""
+
+    def __init__(self, model_path: Optional[Union[str, Path]] = None) -> None:
+        self.available: bool = False
+        self.status_message: str = ""
+        self._session: Any = None
+        self._input_name: str = ""
+
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            self.status_message = "ONNX ArcFace disabled: 'onnxruntime' is not installed."
+            return
+
+        resolved: Optional[Path] = Path(model_path) if model_path is not None else None
+        if resolved is None:
+            eval_dir = Path(__file__).resolve().parent.parent
+            candidates = [
+                eval_dir.parent / "ml_core" / "weights" / "w600k_r50.onnx",
+                Path.home() / ".insightface" / "models" / "buffalo_l" / "w600k_r50.onnx",
+            ]
+            resolved = next((p for p in candidates if p.is_file()), None)
+
+        if resolved is None or not resolved.is_file():
+            self.status_message = "ONNX ArcFace disabled: no local ArcFace .onnx model found."
+            return
+
+        try:
+            providers = (
+                ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                if "CUDAExecutionProvider" in ort.get_available_providers()
+                else ["CPUExecutionProvider"]
+            )
+            self._session = ort.InferenceSession(str(resolved), providers=providers)
+            self._input_name = self._session.get_inputs()[0].name
+            self.available = True
+            self.status_message = f"ONNX ArcFace enabled ({resolved.name})."
+        except Exception as exc:
+            self.status_message = f"ONNX ArcFace disabled (init failed: {exc})."
+
+    def extract_embedding(self, image_bgr: np.ndarray) -> Optional[np.ndarray]:
+        if not self.available or self._session is None or image_bgr is None or image_bgr.size == 0:
+            return None
+        resized = cv2.resize(image_bgr, (112, 112), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32)
+        normed = (rgb - 127.5) / 127.5
+        nchw = np.transpose(normed, (2, 0, 1))[None, ...].astype(np.float32)
+        out = self._session.run(None, {self._input_name: nchw})[0]
+        vec = np.asarray(out, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm) if norm > 1e-12 else vec
+
+
 class VictimRecognizer:
     """Evaluates clean vs. cloaked face recognition similarity on FaceNet (+ optional ArcFace)."""
 
@@ -332,3 +421,192 @@ class VictimRecognizer:
             )
 
         return pd.DataFrame(rows)
+
+    def evaluate_transferability(
+        self,
+        clean_bgr: np.ndarray,
+        cloaked_bgr: np.ndarray,
+        recognizers: Tuple[str, ...] = ("facenet", "arcface"),
+        detect_face: bool = True,
+        onnx_arcface_backend: Optional[ONNXArcFaceBackend] = None,
+    ) -> List[RecognizerTransferResult]:
+        """Evaluate clean vs. cloaked similarity & protection across multiple recognizers."""
+        from .protection_score import map_similarity_to_protection
+
+        results: List[RecognizerTransferResult] = []
+        onnx_backend = onnx_arcface_backend
+
+        for rec_name in recognizers:
+            key = rec_name.lower().strip()
+            if key == "facenet":
+                c_emb, _ = self.facenet.extract_embedding(clean_bgr, detect_face=detect_face)
+                k_emb, _ = self.facenet.extract_embedding(cloaked_bgr, detect_face=detect_face)
+                if c_emb is None or k_emb is None:
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="FaceNet",
+                            status="no_face_detected",
+                            clean_similarity=None,
+                            cloaked_similarity=None,
+                            protection_score=None,
+                            is_protected=None,
+                            threshold=self.facenet_threshold,
+                            note="Face not detected by MTCNN",
+                        )
+                    )
+                else:
+                    clean_sim = cosine_similarity(c_emb, c_emb)
+                    cloak_sim = cosine_similarity(c_emb, k_emb)
+                    prot = map_similarity_to_protection(cloak_sim, threshold=self.facenet_threshold)
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="FaceNet",
+                            status="ok",
+                            clean_similarity=clean_sim,
+                            cloaked_similarity=cloak_sim,
+                            protection_score=prot,
+                            is_protected=bool(cloak_sim < self.facenet_threshold),
+                            threshold=self.facenet_threshold,
+                        )
+                    )
+            elif key == "arcface":
+                if self.arcface is None:
+                    self.arcface = ArcFaceBackend()
+                if not self.arcface.available:
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ArcFace",
+                            status="skipped_unavailable",
+                            clean_similarity=None,
+                            cloaked_similarity=None,
+                            protection_score=None,
+                            is_protected=None,
+                            threshold=self.arcface_threshold,
+                            note=self.arcface.status_message,
+                        )
+                    )
+                    continue
+                c_emb = self.arcface.extract_embedding(clean_bgr)
+                k_emb = self.arcface.extract_embedding(cloaked_bgr)
+                if c_emb is None or k_emb is None:
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ArcFace",
+                            status="no_face_detected",
+                            clean_similarity=None,
+                            cloaked_similarity=None,
+                            protection_score=None,
+                            is_protected=None,
+                            threshold=self.arcface_threshold,
+                            note="Face not detected by InsightFace",
+                        )
+                    )
+                else:
+                    clean_sim = cosine_similarity(c_emb, c_emb)
+                    cloak_sim = cosine_similarity(c_emb, k_emb)
+                    prot = map_similarity_to_protection(cloak_sim, threshold=self.arcface_threshold)
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ArcFace",
+                            status="ok",
+                            clean_similarity=clean_sim,
+                            cloaked_similarity=cloak_sim,
+                            protection_score=prot,
+                            is_protected=bool(cloak_sim < self.arcface_threshold),
+                            threshold=self.arcface_threshold,
+                        )
+                    )
+            elif key in ("onnx", "onnx_arcface"):
+                if onnx_backend is None:
+                    onnx_backend = ONNXArcFaceBackend()
+                if not onnx_backend.available:
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ONNX-ArcFace",
+                            status="skipped_unavailable",
+                            clean_similarity=None,
+                            cloaked_similarity=None,
+                            protection_score=None,
+                            is_protected=None,
+                            threshold=self.arcface_threshold,
+                            note=onnx_backend.status_message,
+                        )
+                    )
+                    continue
+                c_emb = onnx_backend.extract_embedding(clean_bgr)
+                k_emb = onnx_backend.extract_embedding(cloaked_bgr)
+                if c_emb is None or k_emb is None:
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ONNX-ArcFace",
+                            status="no_face_detected",
+                            clean_similarity=None,
+                            cloaked_similarity=None,
+                            protection_score=None,
+                            is_protected=None,
+                            threshold=self.arcface_threshold,
+                        )
+                    )
+                else:
+                    clean_sim = cosine_similarity(c_emb, c_emb)
+                    cloak_sim = cosine_similarity(c_emb, k_emb)
+                    prot = map_similarity_to_protection(cloak_sim, threshold=self.arcface_threshold)
+                    results.append(
+                        RecognizerTransferResult(
+                            recognizer="ONNX-ArcFace",
+                            status="ok",
+                            clean_similarity=clean_sim,
+                            cloaked_similarity=cloak_sim,
+                            protection_score=prot,
+                            is_protected=bool(cloak_sim < self.arcface_threshold),
+                            threshold=self.arcface_threshold,
+                        )
+                    )
+            else:
+                raise ValueError(f"Unsupported recognizer '{rec_name}'.")
+
+        return results
+
+    def evaluate_targeted(
+        self,
+        clean_bgr: np.ndarray,
+        cloaked_bgr: np.ndarray,
+        target_bgr: np.ndarray,
+        detect_face: bool = True,
+    ) -> TargetedEvalResult:
+        """Score targeted cloaking: source identity evasion + decoy target alignment."""
+        from .protection_score import map_similarity_to_protection
+
+        c_emb, _ = self.facenet.extract_embedding(clean_bgr, detect_face=detect_face)
+        k_emb, _ = self.facenet.extract_embedding(cloaked_bgr, detect_face=detect_face)
+        t_emb, _ = self.facenet.extract_embedding(target_bgr, detect_face=detect_face)
+
+        src_clean: Optional[float] = None
+        src_cloak: Optional[float] = None
+        src_drop: Optional[float] = None
+        src_prot: Optional[float] = None
+        src_is_prot: Optional[bool] = None
+        if c_emb is not None and k_emb is not None:
+            src_clean = cosine_similarity(c_emb, c_emb)
+            src_cloak = cosine_similarity(c_emb, k_emb)
+            src_drop = float(src_clean - src_cloak)
+            src_prot = map_similarity_to_protection(src_cloak, threshold=self.facenet_threshold)
+            src_is_prot = bool(src_cloak < self.facenet_threshold)
+
+        tgt_clean: Optional[float] = cosine_similarity(c_emb, t_emb) if (c_emb is not None and t_emb is not None) else None
+        tgt_cloak: Optional[float] = cosine_similarity(k_emb, t_emb) if (k_emb is not None and t_emb is not None) else None
+        tgt_gain: Optional[float] = (
+            float(tgt_cloak - tgt_clean) if (tgt_clean is not None and tgt_cloak is not None) else None
+        )
+
+        return TargetedEvalResult(
+            source_clean_similarity=src_clean,
+            source_cloaked_similarity=src_cloak,
+            source_evasion_drop=src_drop,
+            source_protection_score=src_prot,
+            source_is_protected=src_is_prot,
+            target_clean_similarity=tgt_clean,
+            target_cloaked_similarity=tgt_cloak,
+            target_alignment_gain=tgt_gain,
+            threshold=self.facenet_threshold,
+        )

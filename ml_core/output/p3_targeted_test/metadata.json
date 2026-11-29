@@ -1,0 +1,40 @@
+{
+  "clean_cosine_similarity": 0.9876999855041504,
+  "cloaked_cosine_similarity": -0.5032814741134644,
+  "robust_cloaked_cosine_similarity": -0.4046688973903656,
+  "final_ssim": 0.6322047710418701,
+  "final_lpips": 0.3160533010959625,
+  "eps": 0.06274509803921569,
+  "eps_255": 16.0,
+  "runtime_sec": 33.90814109999337,
+  "perturbation_shape": [
+    160,
+    160,
+    3
+  ],
+  "perturbation_dtype": "float32",
+  "scale_note": "Normalized to [-1.0, 1.0] RGB by dividing delta in [0, 1] space by eps.",
+  "target_clean_sim": 0.01712041348218918,
+  "target_cloaked_sim": 0.5056758522987366,
+  "config": {
+    "eps": 0.06274509803921569,
+    "steps": 30,
+    "batch_size": 8,
+    "lr": 0.005,
+    "perceptual_metric": "lpips",
+    "perceptual_weight": 0.5,
+    "eot_samples": 1,
+    "use_diff_jpeg": true,
+    "jpeg_quality_range": [
+      50,
+      95
+    ],
+    "seed": 42,
+    "mode": "pgd",
+    "tv_weight": 0.0,
+    "adaptive_ensemble": false,
+    "target_weight": 1.0,
+    "export_onnx": false
+  },
+  "encoder": "FaceNet(vggface2)"
+}

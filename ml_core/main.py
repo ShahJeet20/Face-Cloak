@@ -9,9 +9,16 @@ from pathlib import Path
 import torch
 
 from src.diff_jpeg import DiffJPEG
-from src.enrollment import EnrollmentCapturer, load_enrollment_images
+from src.enrollment import EnrollmentCapturer, load_enrollment_images, load_single_face_image
 from src.eot import EoTPipeline
-from src.models import ArcFaceWrapper, EnsembleFaceEncoder, FaceEncoder, FaceNetWrapper, resolve_device
+from src.models import (
+    ArcFaceWrapper,
+    EnsembleFaceEncoder,
+    FaceEncoder,
+    FaceNetWrapper,
+    _find_default_arcface_weights,
+    resolve_device,
+)
 from src.optimizer import AdversarialOptimizer, OptimizationConfig
 
 ML_CORE_DIR = Path(__file__).resolve().parent
@@ -67,7 +74,31 @@ def _cmd_enroll(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check_weights(weights_path: Optional[Path] = None) -> int:
+    detected = weights_path if weights_path is not None else _find_default_arcface_weights()
+    arcface = ArcFaceWrapper(
+        weights_path=weights_path,
+        device=torch.device("cpu"),
+        allow_fallback=True,
+    )
+    print("ArcFace Weights Check:")
+    print(f"  Real Weights Loaded: {not arcface.using_fallback}")
+    print(f"  Candidate Path:      {detected if detected is not None else 'None found'}")
+    print(f"  Status:              {arcface.status_message}")
+    return 0
+
+
 def _cmd_optimize(args: argparse.Namespace) -> int:
+    if getattr(args, "check_weights", False):
+        return _cmd_check_weights(getattr(args, "arcface_weights", None))
+
+    if args.export_onnx and args.mode != "generator":
+        print(
+            "Error: '--export-onnx' requires '--mode generator'.",
+            file=sys.stderr,
+        )
+        return 1
+
     device = resolve_device(args.device)
     steps = args.steps if args.steps is not None else (30 if args.synthetic else 100)
 
@@ -82,6 +113,15 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
             device=device,
         )
         print(f"Loaded {images_01.shape[0]} face crops of shape {tuple(images_01.shape[1:])}.")
+
+    target_image_01: Optional[torch.Tensor] = None
+    if args.target_image is not None:
+        print(f"Loading target decoy face from '{args.target_image}'...")
+        target_image_01 = load_single_face_image(
+            args.target_image,
+            align=not args.no_align,
+            device=device,
+        )
 
     print(f"Initializing FaceNet (vggface2) on device='{device}'...")
     facenet = FaceNetWrapper(pretrained="vggface2", device=device)
@@ -112,6 +152,10 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         use_diff_jpeg=not args.no_diff_jpeg,
         seed=args.seed,
         mode=args.mode,
+        tv_weight=args.tv_weight,
+        adaptive_ensemble=args.adaptive_ensemble,
+        target_weight=args.target_weight,
+        export_onnx=args.export_onnx,
     )
 
     optimizer = AdversarialOptimizer(
@@ -127,6 +171,7 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
         output_dir=args.output_dir,
         show_progress=not args.quiet,
         eval_lpips=True,
+        target_image_01=target_image_01,
     )
 
     print("\nOptimization finished:")
@@ -136,6 +181,11 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     print(f"  Clean cosine sim:        {result.clean_cosine_similarity:.4f}")
     print(f"  Cloaked cosine sim:      {result.cloaked_cosine_similarity:.4f}")
     print(f"  Robust (JPEG+EoT) sim:   {result.robust_cloaked_cosine_similarity:.4f}")
+    if result.target_clean_sim is not None and result.target_cloaked_sim is not None:
+        print(
+            f"  Target decoy sim:        {result.target_clean_sim:.4f} -> "
+            f"{result.target_cloaked_sim:.4f}"
+        )
     if result.model_metrics:
         for model_name, m in result.model_metrics.items():
             print(
@@ -154,6 +204,10 @@ def _cmd_optimize(args: argparse.Namespace) -> int:
     print(f"  Saved preview.png:       {result.preview_path}")
     if result.generator_path is not None:
         print(f"  Saved generator.pt:      {result.generator_path}")
+    if result.onnx_path is not None:
+        print(f"  Saved generator.onnx:    {result.onnx_path}")
+    if result.onnx_telemetry is not None:
+        print(f"  ONNX verification:       {result.onnx_telemetry}")
     return 0
 
 
@@ -161,7 +215,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Face-Cloak Adversarial ML Core CLI (enrollment & PGD optimization)."
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--check-weights",
+        action="store_true",
+        help="Check whether real ArcFace weights are loaded or using fallback surrogate",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     # --- enroll ---
     enroll_p = sub.add_parser("enroll", help="Capture and align enrollment faces from webcam.")
@@ -302,7 +361,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("pgd", "universal", "generator"),
         default="pgd",
-        help="Perturbation mode: 'pgd' (Phase 1 default, alias 'universal') or 'generator' (Phase 2)",
+        help="Perturbation mode: 'pgd' (Phase 1 default, alias 'universal') or 'generator' (Phase 2/3)",
+    )
+    opt_p.add_argument(
+        "--export-onnx",
+        action="store_true",
+        help="Phase 3: export CloakGenerator to generator.onnx (opset 17) when --mode generator",
+    )
+    opt_p.add_argument(
+        "--target-image",
+        type=Path,
+        default=None,
+        help="Phase 3: optional decoy face image for targeted identity cloaking",
+    )
+    opt_p.add_argument(
+        "--target-weight",
+        type=float,
+        default=1.0,
+        help="Weight on target decoy cosine similarity when --target-image is provided (default: 1.0)",
+    )
+    opt_p.add_argument(
+        "--tv-weight",
+        type=float,
+        default=0.0,
+        help="Phase 3: Total Variation smoothness penalty weight (default: 0.0, try 0.05)",
+    )
+    opt_p.add_argument(
+        "--adaptive-ensemble",
+        action="store_true",
+        help="Phase 3: dynamically weight ensemble loss toward harder-to-fool recognizer",
+    )
+    opt_p.add_argument(
+        "--check-weights",
+        action="store_true",
+        help="Report whether real ArcFace weights are loaded or using fallback surrogate",
     )
 
     return parser
@@ -313,6 +405,11 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        if args.command is None:
+            if args.check_weights:
+                return _cmd_check_weights()
+            parser.print_help()
+            return 2
         if args.command == "enroll":
             return _cmd_enroll(args)
         if args.command == "optimize":

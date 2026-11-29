@@ -387,13 +387,28 @@ class EnsembleFaceEncoder(FaceEncoder):
         self,
         images_01: torch.Tensor,
         centroids: Sequence[torch.Tensor],
+        adaptive: bool = False,
+        temperature: float = 3.0,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """Compute weighted mean cosine similarity and per-model cosine similarities."""
+        """Compute weighted mean cosine similarity and per-model cosine similarities.
+
+        When ``adaptive=True``, dynamically concentrates gradient weight onto whichever
+        model currently has higher cosine similarity (harder to fool).
+        """
         per_model: Dict[str, torch.Tensor] = {}
-        total = torch.zeros((), device=images_01.device, dtype=images_01.dtype)
-        for enc, weight, centroid in zip(self.encoders, self.weights, centroids):
+        sims: List[torch.Tensor] = []
+        for enc, centroid in zip(self.encoders, centroids):
             emb = enc.embed(images_01)
             cos = (emb * centroid.to(emb.device)).sum(dim=1).mean()
             per_model[enc.name] = cos
-            total = total + weight * cos
+            sims.append(cos)
+
+        if adaptive and len(sims) > 1:
+            with torch.no_grad():
+                scores = torch.stack([s.detach() for s in sims])
+                dyn_weights = torch.softmax(scores * float(temperature), dim=0)
+            total = sum(w * s for w, s in zip(dyn_weights, sims))
+        else:
+            total = sum(w * s for w, s in zip(self.weights, sims))
+
         return total, per_model

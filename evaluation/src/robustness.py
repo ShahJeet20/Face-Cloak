@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import shutil
 import subprocess
 import tempfile
@@ -74,6 +75,26 @@ def apply_resize_degradation(image_bgr: np.ndarray, scale: float) -> np.ndarray:
     new_h = max(8, int(round(h * scale)))
     down = cv2.resize(image_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
     return cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def apply_gaussian_blur(
+    image_bgr: np.ndarray,
+    kernel_size: int = 5,
+    sigma: float = 0.85,
+) -> np.ndarray:
+    """Apply mild Gaussian blur simulating webcam softness / denoising."""
+    k = max(3, int(kernel_size) | 1)
+    return cv2.GaussianBlur(image_bgr, (k, k), sigmaX=float(sigma), sigmaY=float(sigma))
+
+
+def apply_lighting_jitter(
+    image_bgr: np.ndarray,
+    alpha: float = 1.12,
+    beta: float = 14.0,
+) -> np.ndarray:
+    """Apply mild brightness/contrast shift simulating indoor lighting variation."""
+    shifted = image_bgr.astype(np.float32) * float(alpha) + float(beta)
+    return np.clip(np.round(shifted), 0, 255).astype(np.uint8)
 
 
 def apply_h264_crf(
@@ -238,6 +259,70 @@ def plot_robustness_curves(
     fig.suptitle("Face-Cloak Robustness Across Real-World Channel Degradations", fontsize=13, fontweight="bold")
     fig.tight_layout(rect=[0, 0, 1, 0.94])
     fig.savefig(out, dpi=160)
+    plt.close(fig)
+    return out
+
+
+def plot_stress_test_chart(
+    df: pd.DataFrame,
+    output_path: Union[str, Path],
+    threshold: float = 0.60,
+) -> Path:
+    """Render a dark-themed Cosine Similarity vs. Degradation chart (``robustness_curve.png``)."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    fig, ax = plt.subplots(figsize=(11.5, 5.2), dpi=160, facecolor="#121212")
+    ax.set_facecolor("#1a1a1a")
+
+    labels = df["degradation"].astype(str).tolist()
+    sims = df["cosine_similarity"].astype(float).tolist()
+    x = np.arange(len(labels))
+
+    colors = ["#00e676" if (not np.isnan(s) and s < threshold) else "#ff1744" for s in sims]
+    bars = ax.bar(x, [0.0 if np.isnan(s) else s for s in sims], color=colors, width=0.58, alpha=0.88, zorder=3)
+    ax.plot(x, sims, color="#80d8ff", marker="o", linewidth=1.8, markersize=5, zorder=4, label="Cosine Similarity")
+    ax.axhline(
+        threshold,
+        color="#ffea00",
+        linestyle="--",
+        linewidth=1.6,
+        zorder=5,
+        label=f"Match Threshold ({threshold:.2f})",
+    )
+
+    for bar, val in zip(bars, sims):
+        if not np.isnan(val):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                max(0.02, val) + 0.025,
+                f"{val:.3f}",
+                ha="center",
+                va="bottom",
+                color="#f0f0f0",
+                fontsize=8.2,
+                fontweight="bold",
+            )
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=22, ha="right", color="#d0d0d0", fontsize=8.8)
+    ax.set_ylabel("Cosine Similarity (lower = better protection)", color="#f0f0f0", fontsize=10)
+    ax.set_title(
+        "Face-Cloak Platform Degradation Stress-Test (Cosine Similarity vs. Channel)",
+        color="#00e676",
+        fontsize=12,
+        fontweight="bold",
+        pad=12,
+    )
+    ax.set_ylim(0.0, 1.12)
+    ax.tick_params(axis="y", colors="#d0d0d0")
+    ax.grid(axis="y", linestyle="--", color="#2f2f2f", alpha=0.8, zorder=0)
+    for spine in ax.spines.values():
+        spine.set_color("#333333")
+
+    ax.legend(loc="upper right", facecolor="#1f1f1f", edgecolor="#3a3a3a", labelcolor="#f0f0f0", fontsize=9)
+    fig.tight_layout()
+    fig.savefig(out, dpi=160, facecolor=fig.get_facecolor())
     plt.close(fig)
     return out
 
@@ -448,3 +533,93 @@ class RobustnessEvaluator:
             before_arcface_similarity=before.arcface_similarity,
             roundtrip_arcface_similarity=after.arcface_similarity,
         )
+
+    def run_stress_test(
+        self,
+        clean_bgr: np.ndarray,
+        cloaked_bgr: np.ndarray,
+        output_dir: Union[str, Path],
+        detect_face: bool = True,
+        recognizers: Tuple[str, ...] = ("facenet",),
+        target_bgr: Optional[np.ndarray] = None,
+    ) -> Tuple[pd.DataFrame, Dict[str, Any], Path, Path, Path]:
+        """Run platform degradation stress-test and export CSV, JSON, and ``robustness_curve.png``."""
+        from .report_generator import compute_optional_lpips
+
+        out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        conditions: List[Tuple[str, Any]] = [
+            ("Baseline (Cloaked)", lambda img: img.copy()),
+            ("JPEG Q=95", lambda img: apply_jpeg_compression(img, 95)),
+            ("JPEG Q=75", lambda img: apply_jpeg_compression(img, 75)),
+            ("JPEG Q=50", lambda img: apply_jpeg_compression(img, 50)),
+            ("JPEG Q=30", lambda img: apply_jpeg_compression(img, 30)),
+            ("Resize 50%", lambda img: apply_resize_degradation(img, 0.50)),
+            ("Resize 35%", lambda img: apply_resize_degradation(img, 0.35)),
+            ("Gaussian Blur", lambda img: apply_gaussian_blur(img, kernel_size=5, sigma=0.85)),
+            ("Brightness/Contrast", lambda img: apply_lighting_jitter(img, alpha=1.12, beta=14.0)),
+        ]
+
+        thr = self.recognizer.facenet_threshold
+        rows: List[Dict[str, Any]] = []
+        for label, fn in conditions:
+            degraded = fn(cloaked_bgr)
+            cmp_res = self.recognizer.compare_images(clean_bgr, degraded, detect_face=detect_face)
+            sim = cmp_res.facenet_similarity
+            prot = map_similarity_to_protection(sim, threshold=thr) if sim is not None else None
+            is_prot = bool(sim < thr) if sim is not None else False
+            ssim_val = compute_ssim(clean_bgr, degraded)
+            rows.append(
+                {
+                    "degradation": label,
+                    "cosine_similarity": sim,
+                    "protection_score": prot,
+                    "ssim": ssim_val,
+                    "is_protected": is_prot,
+                    "arcface_similarity": cmp_res.arcface_similarity,
+                }
+            )
+
+        df = pd.DataFrame(rows)
+        csv_path = out_dir / "stress_test_results.csv"
+        df.to_csv(csv_path, index=False)
+
+        valid_prot = [bool(r["is_protected"]) for r in rows[1:] if r["cosine_similarity"] is not None]
+        survival_rate = (sum(1 for v in valid_prot if v) / len(valid_prot) * 100.0) if valid_prot else 0.0
+
+        transfer_results = [
+            r.to_dict()
+            for r in self.recognizer.evaluate_transferability(
+                clean_bgr,
+                cloaked_bgr,
+                recognizers=recognizers,
+                detect_face=detect_face,
+            )
+        ]
+
+        targeted_dict: Optional[Dict[str, Any]] = None
+        if target_bgr is not None:
+            targeted_dict = self.recognizer.evaluate_targeted(
+                clean_bgr, cloaked_bgr, target_bgr, detect_face=detect_face
+            ).to_dict()
+
+        base_row = rows[0]
+        summary: Dict[str, Any] = {
+            "clean_cosine_similarity": 1.0,
+            "cloaked_cosine_similarity": base_row["cosine_similarity"],
+            "protection_score": base_row["protection_score"],
+            "ssim": base_row["ssim"],
+            "lpips": compute_optional_lpips(clean_bgr, cloaked_bgr),
+            "stress_test_survival_rate": float(survival_rate),
+            "threshold": float(thr),
+            "transferability": transfer_results,
+            "targeted": targeted_dict,
+            "conditions": rows,
+        }
+
+        json_path = out_dir / "stress_test_results.json"
+        json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+        plot_path = plot_stress_test_chart(df, out_dir / "robustness_curve.png", threshold=thr)
+        return df, summary, csv_path, json_path, plot_path

@@ -100,6 +100,12 @@ python main.py clipboard --once --perturbation ..\ml_core\outputs\perturbation.n
 python main.py clipboard --watch --perturbation ..\ml_core\outputs\perturbation.npy
 ```
 
+### 7. Phase 3: Platform Stress-Test, Cross-Model Transfer & Report (`stress-test --report`)
+
+```powershell
+python main.py stress-test --clean path\to\photo.jpg --perturbation ..\ml_core\output\my_cloak\perturbation.npy --recognizers facenet arcface --report --output-dir results\stress_test
+```
+
 ---
 
 ## Team Integration Contracts

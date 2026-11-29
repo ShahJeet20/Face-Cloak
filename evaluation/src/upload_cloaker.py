@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
@@ -35,6 +35,8 @@ class UploadCloakResult:
     strength: float = 1.0
     used_ml_core: bool = False
     perturbation_source: str = "synthetic"
+    face_count: int = 1
+    per_face_results: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -309,12 +311,41 @@ def cloak_bgr_image(
         )
     )
     scorer = ProtectionScorer(recognizer=active_rec, threshold=active_rec.facenet_threshold)
-    score_res = scorer.score(
-        cloaked_bgr,
-        clean_frame_bgr=image_bgr,
-        detect_face=detect_face,
-        compute_ssim_score=True,
-    )
+    detected_boxes = _detect_face_boxes_bgr(image_bgr) if detect_face else None
+    xywh_boxes: List[Tuple[int, int, int, int]] = []
+    if detected_boxes is not None and len(detected_boxes) > 0:
+        for b in detected_boxes:
+            x1 = max(0, int(round(b[0])))
+            y1 = max(0, int(round(b[1])))
+            x2 = min(image_bgr.shape[1], int(round(b[2])))
+            y2 = min(image_bgr.shape[0], int(round(b[3])))
+            if x2 - x1 > 0 and y2 - y1 > 0:
+                xywh_boxes.append((x1, y1, x2 - x1, y2 - y1))
+        # Primary face (largest box) first
+        xywh_boxes.sort(key=lambda box: box[2] * box[3], reverse=True)
+
+    if len(xywh_boxes) > 1:
+        per_face = scorer.score_multi_face(
+            cloaked_bgr,
+            clean_frame_bgr=image_bgr,
+            face_bboxes=xywh_boxes,
+            detect_face=False,
+            compute_ssim_score=True,
+        )
+        score_res = per_face[0]
+        per_face_dicts = [r.to_dict() for r in per_face]
+        face_count = len(per_face)
+    else:
+        score_res = scorer.score(
+            cloaked_bgr,
+            clean_frame_bgr=image_bgr,
+            face_bbox=xywh_boxes[0] if len(xywh_boxes) == 1 else None,
+            detect_face=detect_face if not xywh_boxes else False,
+            compute_ssim_score=True,
+        )
+        per_face_dicts = [score_res.to_dict()]
+        face_count = len(xywh_boxes) if xywh_boxes else (1 if score_res.face_detected else 0)
+
     ssim_val = (
         float(score_res.ssim)
         if score_res.ssim is not None
@@ -331,6 +362,8 @@ def cloak_bgr_image(
         strength=float(strength),
         used_ml_core=used_ml_core,
         perturbation_source=pert_source,
+        face_count=face_count,
+        per_face_results=per_face_dicts,
     )
     return cloaked_bgr, result
 

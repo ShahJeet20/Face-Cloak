@@ -1,0 +1,96 @@
+{
+  "clean_cosine_similarity": 1.0,
+  "cloaked_cosine_similarity": 0.24088293313980103,
+  "protection_score": 93.97792667150497,
+  "ssim": 0.9913269969520279,
+  "lpips": 0.006737689487636089,
+  "stress_test_survival_rate": 100.0,
+  "threshold": 0.6,
+  "transferability": [
+    {
+      "recognizer": "FaceNet",
+      "status": "ok",
+      "clean_similarity": 1.0,
+      "cloaked_similarity": 0.24088293313980103,
+      "protection_score": 93.97792667150497,
+      "is_protected": true,
+      "threshold": 0.6,
+      "note": ""
+    }
+  ],
+  "targeted": null,
+  "conditions": [
+    {
+      "degradation": "Baseline (Cloaked)",
+      "cosine_similarity": 0.24088293313980103,
+      "protection_score": 93.97792667150497,
+      "ssim": 0.9913269969520279,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "JPEG Q=95",
+      "cosine_similarity": 0.26411399245262146,
+      "protection_score": 93.39715018868446,
+      "ssim": 0.9842602093127062,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "JPEG Q=75",
+      "cosine_similarity": 0.2251725196838379,
+      "protection_score": 94.37068700790405,
+      "ssim": 0.9677010090094592,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "JPEG Q=50",
+      "cosine_similarity": 0.24297521966548083,
+      "protection_score": 93.92561950836298,
+      "ssim": 0.9607954332477037,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "JPEG Q=30",
+      "cosine_similarity": 0.24224987579881405,
+      "protection_score": 93.94375310502964,
+      "ssim": 0.9533577482188974,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "Resize 50%",
+      "cosine_similarity": 0.24620723724365234,
+      "protection_score": 93.84481906890869,
+      "ssim": 0.9790021666032466,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "Resize 35%",
+      "cosine_similarity": 0.2609122395515442,
+      "protection_score": 93.4771940112114,
+      "ssim": 0.9746018736003194,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "Gaussian Blur",
+      "cosine_similarity": 0.25407353043556213,
+      "protection_score": 93.64816173911095,
+      "ssim": 0.9835100480831053,
+      "is_protected": true,
+      "arcface_similarity": null
+    },
+    {
+      "degradation": "Brightness/Contrast",
+      "cosine_similarity": 0.22745364904403687,
+      "protection_score": 94.31365877389908,
+      "ssim": 0.9068493523243845,
+      "is_protected": true,
+      "arcface_similarity": null
+    }
+  ]
+}

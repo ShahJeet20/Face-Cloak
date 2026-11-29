@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>Face-Cloak Evaluation Report</title>
+<style>
+  body { background:#121212; color:#f0f0f0; font-family:Segoe UI,Inter,sans-serif; max-width:960px; margin:32px auto; padding:0 16px; }
+  h1,h2 { color:#00e676; }
+  table { width:100%; border-collapse:collapse; margin:16px 0; background:#1a1a1a; border-radius:8px; overflow:hidden; }
+  th,td { padding:10px 12px; border-bottom:1px solid #2c2c2c; text-align:left; }
+  th { color:#9e9e9e; font-size:12px; text-transform:uppercase; }
+  .pass { color:#00e676; font-weight:bold; }
+  .fail { color:#ff1744; font-weight:bold; }
+</style>
+</head>
+<body>
+  <h1>Face-Cloak Evaluation Benchmark Report</h1>
+  <p>Generated: 2026-11-29 22:05:05</p>
+  <h2>Executive Summary</h2>
+  <table>
+    <tr><th>Metric</th><th>Value</th></tr>
+    <tr><td>Clean Cosine Similarity</td><td>1.0000</td></tr>
+    <tr><td>Cloaked Cosine Similarity</td><td>0.7872</td></tr>
+    <tr><td>Protection Score (%)</td><td>45.2%</td></tr>
+    <tr><td>Perceptual Quality (SSIM)</td><td>0.9964</td></tr>
+    <tr><td>Perceptual Distance (LPIPS)</td><td>0.0014</td></tr>
+    <tr><td>Stress-Test Survival Rate</td><td>0.0%</td></tr>
+  </table>
+  <h2>Stress-Test Breakdown</h2>
+  <table>
+    <tr><th>Condition</th><th>Cosine Similarity</th><th>Protection Score</th><th>SSIM</th><th>Status</th></tr>
+    <tr><td>Baseline (Cloaked)</td><td>0.7872</td><td>45.2%</td><td>0.9964</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>JPEG Q=95</td><td>0.7784</td><td>47.1%</td><td>0.9891</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>JPEG Q=75</td><td>0.7834</td><td>46.0%</td><td>0.9724</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>JPEG Q=50</td><td>0.7860</td><td>45.5%</td><td>0.9654</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>JPEG Q=30</td><td>0.7803</td><td>46.7%</td><td>0.9579</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>Resize 50%</td><td>0.7855</td><td>45.6%</td><td>0.9836</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>Resize 35%</td><td>0.7979</td><td>43.0%</td><td>0.9788</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>Gaussian Blur</td><td>0.7843</td><td>45.8%</td><td>0.9882</td><td class='fail'>EXPOSED</td></tr>
+<tr><td>Brightness/Contrast</td><td>0.7641</td><td>50.1%</td><td>0.9116</td><td class='fail'>EXPOSED</td></tr>
+
+  </table>
+  <h2>Robustness Curve</h2><img src='robustness_curve.png' style='max-width:100%;border-radius:8px;'/>
+</body>
+</html>
