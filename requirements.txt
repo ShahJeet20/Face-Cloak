@@ -13,6 +13,11 @@ lpips>=0.1.4
 pytorch-msssim>=1.0.0
 tqdm>=4.66.0
 
+# ONNX Neural Generator & MediaPipe compatibility (Phase 3)
+protobuf==4.25.9
+onnx==1.17.0
+onnxruntime>=1.17.0
+
 # Real-time video & virtual camera (video_pipeline)
 mediapipe==0.10.21
 pyvirtualcam>=0.11.0
@@ -28,4 +33,3 @@ PySide6>=6.6.0,<6.9.0
 
 # Optional ArcFace evaluation backend (skipped gracefully if absent):
 # insightface>=0.7.3
-# onnxruntime>=1.17.0
